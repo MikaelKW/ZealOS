@@ -482,6 +482,8 @@ U0 RegularInstallWiz()
 	if (Letter2Drive(drv_let)->fs_type == FSt_EXT2)
 	{//Also asked when an ext2 partition was not formatted: it can't boot by itself.
 		ext2_boot_let = Ext2BootLetterGet(drv_let, FALSE);
+		if (BlkDevIsGPT(Letter2BlkDev(ext2_boot_let)))
+			"If other systems boot from %C, formatting it removes their boot loaders.\n", ext2_boot_let;
 		"$$RED$$Format %C Partition as FAT32?$$FG$$\n", ext2_boot_let;
 		if (YorN)
 			Format(ext2_boot_let,, FALSE, FSt_FAT32);
