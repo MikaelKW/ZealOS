@@ -38,7 +38,7 @@ $ID,-2$5) Use Linux's Grub or ZealOS' $LK,"BootMHDIns",A="MN:BootMHDIns"$($FG,2$
 $ID,2$
 The $LK,"BootMHDIns",A="MN:BootMHDIns"$() command places a boot loader on a drive.	It saves the old master boot record to $FG,2$/Boot/OldMBR.BIN$FG$ and replaces it.	When you boot, you will have the option of booting the old master boot record.	This command can be skipped if you already have a boot loader.	Be sure not to lose the copy of the old boot record, like if you reformat the drive.
 
-If the partition is ext2, this step is different: see $LK,"Booting from ext2",A="FF:::/Doc/Ext2.DD,Booting from ext2"$.
+If the partition is ext2, this step is different: see $LK,"Booting from ext2",A="FF:::/Doc/Ext2.DD,Booting from ext2"$.  The same goes for $LK,"GPT",A="FI:::/Doc/GPT.DD"$ disks.
 
 Delete $FG,2$/Boot/OldMBR.BIN$FG$ if you want to get a fresh copy of a mbr, like if installing from your own custom CD containing it's own $FG,2$/Boot/OldMBR.BIN$FG$ onto a system with a non-ZealOS boot loader.
 

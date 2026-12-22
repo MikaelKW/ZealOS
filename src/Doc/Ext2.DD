@@ -2,7 +2,7 @@ $WW,1$$FG,5$$TX+CX,"Ext2 File System"$$FG$
 
 ZealOS can read, write, format and boot from $FG,2$ext2$FG$ partitions, so files can be shared with Linux without $FG,2$FAT32$FG$'s limits. The driver is $LK,"::/Kernel/BlkDev/FileSysExt2.ZC"$.
 
-$LK,"Mount",A="MN:Mount"$() finds ext2 on MBR partitions of type $FG,2$0x83$FG$ (Linux). The usual commands work: $LK,"Dir",A="MN:Dir"$, $LK,"Cd",A="MN:Cd"$, $LK,"Copy",A="MN:Copy"$, $LK,"Del",A="MN:Del"$, $LK,"DirMake",A="MN:DirMake"$, $LK,"FileRead",A="MN:FileRead"$, $LK,"FileWrite",A="MN:FileWrite"$, $LK,"FOpen",A="MN:FOpen"$, $LK,"DiskCheck",A="MN:DiskCheck"$, $LK,"DriveView",A="MN:DriveView"$, $LK,"DriveUnused",A="MN:DriveUnused"$.
+$LK,"Mount",A="MN:Mount"$() finds ext2 on MBR partitions of type $FG,2$0x83$FG$ (Linux) and on $LK,"GPT",A="FI:::/Doc/GPT.DD"$ disks. The usual commands work: $LK,"Dir",A="MN:Dir"$, $LK,"Cd",A="MN:Cd"$, $LK,"Copy",A="MN:Copy"$, $LK,"Del",A="MN:Del"$, $LK,"DirMake",A="MN:DirMake"$, $LK,"FileRead",A="MN:FileRead"$, $LK,"FileWrite",A="MN:FileWrite"$, $LK,"FOpen",A="MN:FOpen"$, $LK,"DiskCheck",A="MN:DiskCheck"$, $LK,"DriveView",A="MN:DriveView"$, $LK,"DriveUnused",A="MN:DriveUnused"$.
 
 $FG,5$Supported$FG$
 * Revision 0 and 1, block sizes 1K, 2K and 4K.
@@ -24,10 +24,10 @@ $FG,5$Limits$FG$
 
 * $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
 
-* MBR partitions on $FG,2$SATA$FG$ drives only.  No $FG,2$GPT$FG$.
+* Partitions on $FG,2$SATA$FG$ drives only.
 
 $FG,5$Making an ext2 Partition$FG$
-$LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2$ FSt_EXT2$FG$) formats partition $FG,2$D$FG$ and sets its partition type.
+$LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2$ FSt_EXT2$FG$) formats partition $FG,2$D$FG$ and, on an MBR disk, sets its partition type.
 
 $BK,1$WARNING:$BK,0$	This erases the partition.
 
@@ -40,7 +40,7 @@ $ID,2$1) $LK,"BootHDIns",A="MN:BootHDIns"$($FG,2$'D'$FG$) compiles the kernel.
 
 2) $FG,2$#include "::/Boot/Limine-BIOS-HDD.HH"$FG$ and $FG,2$#include "::/System/Boot/LimineMHDIns.ZC"$FG$ load the boot loader installer.  They are not loaded by default.
 
-3) $LK,"LimineExt2Ins",A="FF:::/System/Boot/LimineMHDIns.ZC,Bool LimineExt2Ins"$($FG,2$'C'$FG$,$FG,2$ 'D'$FG$) copies the kernel and the Limine files to $FG,2$C$FG$, and makes the disk bootable.
+3) $LK,"LimineExt2Ins",A="FF:::/System/Boot/LimineMHDIns.ZC,Bool LimineExt2Ins"$($FG,2$'C'$FG$,$FG,2$ 'D'$FG$) copies the kernel and the Limine files to $FG,2$C$FG$, and makes the disk bootable.  On a $LK,"GPT",A="FI:::/Doc/GPT.DD"$ disk, only with $FG,2$UEFI$FG$.
 $ID,-2$
 The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the kernel, $LK,"BootHDIns",A="MN:BootHDIns"$() updates that copy, if it is clear which one it is: the only partition on the same disk with the $FG,2$Limine$FG$ files and without a ZealOS system, when there is only one ext2 system on the disk.  Otherwise it tells you to do it: $LK,"Copy",A="MN:Copy"$($FG,2$"D:/Boot/Kernel.ZXE"$FG$,$FG,2$ "C:/Boot/Kernel.ZXE"$FG$).
 
