@@ -8,6 +8,7 @@
 #include "DiskBlk"
 #include "DiskClus"
 #include "DiskStrB"
+#include "DiskGPT"
 #include "DiskAddDev"
 #include "DiskDirA"
 #include "FileSysISO"

@@ -367,6 +367,7 @@ extern			U0				 AHCIDebugMode(Bool mode=TRUE);
 extern			U0				 AHCIPortInit(CBlkDev *bd, CAHCIPort *port, I64 port_num);
 extern			I64				 AHCIPortSignatureGet(I64 port_num);
 extern			I64				 AHCIAtaBlksRW(		CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write);
+extern			Bool			 BlkDevIsGPT(		CBlkDev *bd);
 extern			I64				 AHCIAtaBlksRead(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern 			I64				 AHCIAtaBlksWrite(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern			U0				 AHCIAtaFlush(		CBlkDev *bd);
