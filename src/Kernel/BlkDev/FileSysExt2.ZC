@@ -44,6 +44,7 @@
 #define EXT2_S_IFMT		0xF000
 #define EXT2_S_IFDIR	0x4000
 #define EXT2_S_IFREG	0x8000
+#define EXT2_S_IFLNK	0xA000
 
 #define EXT2_MODE_WRITE	0x92 //Write bits for user, group, other
 
@@ -59,6 +60,10 @@
 #define EXT4_EXTENT_MAX_DEPTH	5
 #define EXT4_EXTENT_MAX_LEN		0x8000 //A bigger ee_len means unwritten: reads as zeros.
 #define EXT2_MAP_LEVELS			EXT4_EXTENT_MAX_DEPTH
+
+#define EXT2_LINKS_MAX		16 //Symbolic links followed for one name.
+#define EXT2_LINK_LEN_MAX	4095
+#define EXT2_DIRS_NUM		8
 
 class CExt2SuperBlk //1024 bytes at byte 1024 of the partition.
 {
@@ -217,6 +222,14 @@ class CExt2Map //Indirect block or extent tree cache for sequential block mappin
 	I64	 ext_first, //Last extent or hole found
 		 ext_len,
 		 ext_start; //0 = hole
+};
+
+class CExt2Dirs //Directories kept in memory while following symbolic links.
+{
+	I64  ino[EXT2_DIRS_NUM],
+		 size[EXT2_DIRS_NUM];
+	U8	*buf[EXT2_DIRS_NUM];
+	I64  next;
 };
 
 CExt2Info *Ext2Info(CDrive *drive)
@@ -700,32 +713,30 @@ Bool Ext2DirEntryNext(CDrive *drive, U8 *dir, I64 dir_size, I64 *_pos, I64 *_ino
 	return FALSE;
 }
 
-Bool Ext2CDirFill(CDrive *drive, CDirEntry *tmpde, I64 ino, U8 *name)
-{//Fill a CDirEntry from inode ino. FALSE for unsupported file types.
-	CExt2Inode inode;
+Bool Ext2LinkIsFast(CDrive *drive, CExt2Inode *inode)
+{//Is it a symbolic link with its target in i_block? Then that has no block numbers.
+	I64 xattr_blks = 0;
 
-	MemSet(tmpde, 0, sizeof(CDirEntry));
-	if (!Ext2InodeRead(drive, ino, &inode) || inode.i_flags & EXT4_ENCRYPT_FL)
-		return FALSE;
-	switch (inode.i_mode & EXT2_S_IFMT)
-	{
-		case EXT2_S_IFDIR:
-			tmpde->attr = RS_ATTR_DIR;
-			break;
-		case EXT2_S_IFREG:
-			tmpde->attr = 0;
-			break;
-		default:
-			return FALSE; //Symlinks, devices, etc.
-	}
-	if (!(inode.i_mode & EXT2_MODE_WRITE)) //No write permission for anyone.
-		tmpde->attr |= RS_ATTR_READ_ONLY;
-	StrCopy(tmpde->name, name);
-	tmpde->clus		= ino;
-	tmpde->size		= Ext2InodeSize(drive, &inode);
-	tmpde->datetime	= Ext2Unix2CDate(inode.i_mtime);
+	if (inode->i_file_acl)
+		xattr_blks = Ext2Info(drive)->sects_per_blk;
+	return inode->i_mode & EXT2_S_IFMT == EXT2_S_IFLNK && !(inode->i_flags & EXT4_EXTENTS_FL) &&
+			inode->i_blocks <= xattr_blks;
+}
 
-	return TRUE;
+U8 *Ext2LinkRead(CDrive *drive, CExt2Inode *inode)
+{//MAlloc()ed target of a symbolic link. NULL if it can't be used.
+	U8 *res;
+
+	if (!(1 <= inode->i_size <= EXT2_LINK_LEN_MAX) || inode->i_flags & EXT4_ENCRYPT_FL)
+		return NULL;
+	if (!Ext2LinkIsFast(drive, inode))
+		return Ext2InodeDataRead(drive, inode);
+	if (inode->i_size >= sizeof(U32) * EXT2_N_BLOCKS)
+		return NULL;
+	res = CAlloc(inode->i_size + 1);
+	MemCopy(res, inode->i_block, inode->i_size);
+
+	return res;
 }
 
 U8 *Ext2DirRead(CDrive *drive, I64 dir_ino, I64 *_size)
@@ -739,6 +750,38 @@ U8 *Ext2DirRead(CDrive *drive, I64 dir_ino, I64 *_size)
 	return Ext2InodeDataRead(drive, &inode, _size);
 }
 
+U8 *Ext2DirsGet(CDrive *drive, CExt2Dirs *dirs, I64 dir_ino, I64 *_size)
+{//Like $LK,"Ext2DirRead",A="MN:Ext2DirRead"$(), but dirs keeps the buffer.
+	I64	 i;
+	U8	*buf;
+
+	for (i = 0; i < EXT2_DIRS_NUM; i++)
+		if (dirs->buf[i] && dirs->ino[i] == dir_ino)
+		{
+			*_size = dirs->size[i];
+			return dirs->buf[i];
+		}
+	if (!(buf = Ext2DirRead(drive, dir_ino, _size)))
+		return NULL;
+	i = dirs->next;
+	dirs->next = (i + 1) % EXT2_DIRS_NUM;
+	Free(dirs->buf[i]);
+	dirs->buf[i]	= buf;
+	dirs->ino[i]	= dir_ino;
+	dirs->size[i]	= *_size;
+
+	return buf;
+}
+
+U0 Ext2DirsFree(CExt2Dirs *dirs)
+{
+	I64 i;
+
+	for (i = 0; i < EXT2_DIRS_NUM; i++)
+		Free(dirs->buf[i]);
+	MemSet(dirs, 0, sizeof(CExt2Dirs));
+}
+
 I64 Ext2DirNameLen(CDrive *drive, CExt2DirEntry *de)
 {
 	if (Ext2Info(drive)->filetype)
@@ -746,30 +789,161 @@ I64 Ext2DirNameLen(CDrive *drive, CExt2DirEntry *de)
 	return de->name_len | de->file_type << 8;
 }
 
-I64 Ext2NameFind(CDrive *drive, I64 dir_ino, U8 *name, I64 len)
+I64 Ext2NameFind(CDrive *drive, CExt2Dirs *dirs, I64 dir_ino, U8 *name, I64 len)
 {//Inode number of any kind of entry in a directory, also those that are not listed. 0 if not found.
 	CExt2DirEntry	*de;
-	I64				 dir_size, pos = 0, res = 0;
+	I64				 dir_size, pos = 0;
 	U8				*dir;
 
-	if (!(dir = Ext2DirRead(drive, dir_ino, &dir_size)))
+	if (!(dir = Ext2DirsGet(drive, dirs, dir_ino, &dir_size)))
 		return 0;
 	while (pos + 8 <= dir_size)
 	{
 		de = dir + pos;
 		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
-			break;
+			return 0;
 		if (de->inode && Ext2DirNameLen(drive, de) == len && 8 + len <= de->rec_len &&
 				!MemCompare(de(U8 *) + sizeof(CExt2DirEntry), name, len))
-		{
-			res = de->inode;
-			break;
-		}
+			return de->inode;
 		pos += de->rec_len;
 	}
-	Free(dir);
+	return 0;
+}
+
+Bool Ext2NameUsed(CDrive *drive, I64 dir_ino, U8 *name)
+{//Is there any kind of entry with this name?
+	CExt2Dirs	dirs;
+	Bool		res;
+
+	MemSet(&dirs, 0, sizeof(CExt2Dirs));
+	res = ToBool(Ext2NameFind(drive, &dirs, dir_ino, name, StrLen(name)));
+	Ext2DirsFree(&dirs);
 
 	return res;
+}
+
+I64 Ext2LinkFollow(CDrive *drive, CExt2Dirs *dirs, I64 dir_ino, CExt2Inode *inode)
+{//Follow the symbolic link inode, which is in directory dir_ino. Returns the inode number it leads to and
+//reads that into inode, 0 if there is none. Targets starting with '/' start at this volume's root.
+	I64	 ino, links = 0, len;
+	U8	*path = StrNew(""), *rest = path, *target, *tmp;
+
+	while (TRUE)
+	{
+		if (inode->i_mode & EXT2_S_IFMT == EXT2_S_IFLNK)
+		{//Continue with the link's target, then the rest of the path.
+			links++;
+			if (links > EXT2_LINKS_MAX || !(target = Ext2LinkRead(drive, inode)))
+				break;
+			tmp = MStrPrint("%s/%s", target, rest);
+			Free(target);
+			Free(path);
+			path = tmp;
+			rest = path;
+			if (*path == '/')
+				dir_ino = EXT2_ROOT_INO;
+		}
+		else
+			dir_ino = ino;
+		while (*rest == '/')
+			rest++;
+		if (!*rest)
+		{
+			Free(path);
+			if (Ext2InodeRead(drive, dir_ino, inode))
+				return dir_ino;
+			return 0;
+		}
+		len = 0;
+		while (rest[len] && rest[len] != '/')
+			len++;
+		if (!(ino = Ext2NameFind(drive, dirs, dir_ino, rest, len)) || !Ext2InodeRead(drive, ino, inode))
+			break;
+		rest += len;
+	}
+	Free(path);
+
+	return 0;
+}
+
+Bool Ext2PathHasLink(CDrive *drive, U8 *path)
+{//Does a directory's path go through a symbolic link?
+	CExt2Dirs	dirs;
+	CExt2Inode	inode;
+	I64			ino = EXT2_ROOT_INO, len;
+	Bool		res = FALSE;
+
+	MemSet(&dirs, 0, sizeof(CExt2Dirs));
+	while (*path && !res)
+	{
+		while (*path == '/')
+			path++;
+		len = 0;
+		while (path[len] && path[len] != '/')
+			len++;
+		if (len)
+		{
+			if (!(ino = Ext2NameFind(drive, &dirs, ino, path, len)) || !Ext2InodeRead(drive, ino, &inode))
+				break;
+			res = inode.i_mode & EXT2_S_IFMT == EXT2_S_IFLNK;
+			path += len;
+		}
+	}
+	Ext2DirsFree(&dirs);
+
+	return res;
+}
+
+Bool Ext2CDirFill(CDrive *drive, CDirEntry *tmpde, I64 dir_ino, I64 ino, U8 *name, CExt2Dirs *dirs=NULL,
+	Bool *_is_link=NULL)
+{//Fill a CDirEntry from inode ino, an entry of directory dir_ino. For a symbolic link that is the file or
+//directory it leads to. FALSE for anything else.
+	CExt2Inode	inode;
+	CExt2Dirs	tmp_dirs;
+	Bool		is_link;
+
+	MemSet(tmpde, 0, sizeof(CDirEntry));
+	if (_is_link)
+		*_is_link = FALSE;
+	if (!Ext2InodeRead(drive, ino, &inode))
+		return FALSE;
+	is_link = inode.i_mode & EXT2_S_IFMT == EXT2_S_IFLNK;
+	if (is_link)
+	{
+		if (dirs)
+			ino = Ext2LinkFollow(drive, dirs, dir_ino, &inode);
+		else
+		{
+			MemSet(&tmp_dirs, 0, sizeof(CExt2Dirs));
+			ino = Ext2LinkFollow(drive, &tmp_dirs, dir_ino, &inode);
+			Ext2DirsFree(&tmp_dirs);
+		}
+		if (!ino)
+			return FALSE;
+		if (_is_link)
+			*_is_link = TRUE;
+	}
+	if (inode.i_flags & EXT4_ENCRYPT_FL)
+		return FALSE;
+	switch (inode.i_mode & EXT2_S_IFMT)
+	{
+		case EXT2_S_IFDIR:
+			tmpde->attr = RS_ATTR_DIR;
+			break;
+		case EXT2_S_IFREG:
+			tmpde->attr = 0;
+			break;
+		default:
+			return FALSE; //Devices, etc.
+	}
+	if (!(inode.i_mode & EXT2_MODE_WRITE)) //No write permission for anyone.
+		tmpde->attr |= RS_ATTR_READ_ONLY;
+	StrCopy(tmpde->name, name);
+	tmpde->clus		= ino;
+	tmpde->size		= Ext2InodeSize(drive, &inode);
+	tmpde->datetime	= Ext2Unix2CDate(inode.i_mtime);
+
+	return TRUE;
 }
 
 Bool Ext2FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I64 fuf_flags=0)
@@ -793,7 +967,7 @@ Bool Ext2FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I6
 			unlock = DriveLock(drive);
 			if (dir = Ext2DirRead(drive, cur_dir_clus, &dir_size))
 				while (Ext2DirEntryNext(drive, dir, dir_size, &pos, &ino, ename, &ftype))
-					if (*ename && !StrCompare(dname, ename) && Ext2CDirFill(drive, _res, ino, ename))
+					if (*ename && !StrCompare(dname, ename) && Ext2CDirFill(drive, _res, cur_dir_clus, ino, ename))
 					{
 						if (!(fuf_flags & FUF_JUST_DIRS && !(_res->attr & RS_ATTR_DIR)) &&
 								!(fuf_flags & FUF_JUST_FILES && _res->attr & RS_ATTR_DIR))
@@ -865,9 +1039,12 @@ CDirEntry *Ext2FilesFind(U8 *files_find_mask, I64 fuf_flags, CDirEntry *parent=N
 	U8			*dir = NULL, name[CDIR_FILENAME_LEN];
 	I64			 dir_size = 0, sub_dir_size, pos = 0, ino, ftype, cur_dir_clus;
 	CDirEntry	*res = NULL, *tmpde;
+	CExt2Dirs	 dirs;
+	Bool		 is_link;
 
 	if (fuf_flags & ~FUG_FILES_FIND)
 		throw('FUF');
+	MemSet(&dirs, 0, sizeof(CExt2Dirs));
 	try
 	{
 		DriveLock(drive);
@@ -878,13 +1055,13 @@ CDirEntry *Ext2FilesFind(U8 *files_find_mask, I64 fuf_flags, CDirEntry *parent=N
 			if (*name && FileNameCheck(name))
 			{
 				tmpde = MAlloc(sizeof(CDirEntry));
-				if (!Ext2CDirFill(drive, tmpde, ino, name))
+				if (!Ext2CDirFill(drive, tmpde, cur_dir_clus, ino, name, &dirs, &is_link))
 					DirEntryDel(tmpde);
 				else
 				{
 					tmpde->parent = parent;
-					if (Bt(&fuf_flags, FUf_RECURSE) && tmpde->attr & RS_ATTR_DIR && *tmpde->name != '.')
-					{
+					if (Bt(&fuf_flags, FUf_RECURSE) && tmpde->attr & RS_ATTR_DIR && *tmpde->name != '.' && !is_link)
+					{//Not into linked directories: they can lead back here.
 						tmpde->next = res;
 						res = tmpde;
 						tmpde->full_name = DirNameAbs(tmpde->name);
@@ -914,11 +1091,13 @@ CDirEntry *Ext2FilesFind(U8 *files_find_mask, I64 fuf_flags, CDirEntry *parent=N
 			}
 		}
 		Free(dir);
+		Ext2DirsFree(&dirs);
 		DriveUnlock(drive);
 	}
 	catch
 	{
 		Free(dir);
+		Ext2DirsFree(&dirs);
 		DriveUnlock(drive);
 	}
 	if (_dir_size)
@@ -1224,6 +1403,8 @@ U0 Ext2InodeBlksCollect(CDrive *drive, CExt2Inode *inode, CExt2BlkList *l)
 {//Every data and indirect block of inode (not the extended attribute block).
 	I64 i;
 
+	if (Ext2LinkIsFast(drive, inode))
+		return;
 	for (i = 0; i < EXT2_NDIR_BLOCKS; i++)
 		if (inode->i_block[i])
 			Ext2ListAdd(l, inode->i_block[i]);
@@ -1622,7 +1803,7 @@ I64 Ext2FileWriteIno(CDrive *drive, I64 dir_ino, U8 *name, U8 *buf, I64 size, CD
 	}
 	else
 	{
-		if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
+		if (Ext2NameUsed(drive, dir_ino, name))
 		{
 			PrintErr("Name used by something that is not a file: \"%s\".\n", name);
 			return 0;
@@ -1670,7 +1851,7 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 
 	if (!dir_ino)
 		return 0;
-	if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
+	if (Ext2NameUsed(drive, dir_ino, name))
 	{
 		PrintErr("File exists: \"%s\".\n", name);
 		return 0;
@@ -1721,7 +1902,10 @@ I64 Ext2FilesDelIno(CDrive *drive, I64 dir_ino, U8 *files_find_mask, I64 fuf_fla
 	I64			 dir_size, pos = 0, ino, ftype, res = 0;
 	CDirEntry	*list = NULL, *tmpde, *next;
 	CExt2Inode	 inode, parent;
+	CExt2Dirs	 dirs;
+	Bool		 is_link;
 
+	MemSet(&dirs, 0, sizeof(CExt2Dirs));
 	if (!dir_ino || !(dir = Ext2DirRead(drive, dir_ino, &dir_size)))
 		return 0;
 	while (Ext2DirEntryNext(drive, dir, dir_size, &pos, &ino, name, &ftype))
@@ -1729,14 +1913,21 @@ I64 Ext2FilesDelIno(CDrive *drive, I64 dir_ino, U8 *files_find_mask, I64 fuf_fla
 				FilesFindMatch(name, files_find_mask, fuf_flags))
 		{
 			tmpde = MAlloc(sizeof(CDirEntry));
-			if (Ext2CDirFill(drive, tmpde, ino, name) && (del_dir || !(tmpde->attr & RS_ATTR_DIR)))
+			if (Ext2CDirFill(drive, tmpde, dir_ino, ino, name, &dirs, &is_link) &&
+					(del_dir || !(tmpde->attr & RS_ATTR_DIR)))
 			{
+				if (is_link)
+				{//Delete the link, not what it leads to.
+					tmpde->clus = ino;
+					tmpde->attr &= ~RS_ATTR_DIR;
+				}
 				tmpde->next = list;
 				list = tmpde;
 			}
 			else
 				Free(tmpde);
 		}
+	Ext2DirsFree(&dirs);
 	Free(dir);
 	while (list)
 	{
@@ -1852,7 +2043,12 @@ I64 Ext2FilesDel(CDrive *drive, U8 *cur_dir, U8 *files_find_mask, I64 fuf_flags,
 	{
 		unlock_break = BreakLock;
 		unlock = DriveLock(drive);
-		res = Ext2FilesDelIno(drive, Name2DirClus(drive, cur_dir), files_find_mask, fuf_flags, del_dir, print_message);
+		if (Ext2PathHasLink(drive, cur_dir))
+//$LK,"DelTree",A="MN:DelTree"$() and the file manager empty a directory before deleting it. If it's a link, only
+//the link must go.
+			PrintErr("Nothing deleted, this is a link's target: \"%s\".\n", cur_dir);
+		else
+			res = Ext2FilesDelIno(drive, Name2DirClus(drive, cur_dir), files_find_mask, fuf_flags, del_dir, print_message);
 		Ext2MetaFlush(drive);
 		if (unlock)
 			DriveUnlock(drive);
