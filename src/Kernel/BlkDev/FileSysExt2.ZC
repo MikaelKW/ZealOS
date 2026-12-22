@@ -531,6 +531,39 @@ U8 *Ext2DirRead(CDrive *drive, I64 dir_ino, I64 *_size)
 	return Ext2InodeDataRead(drive, &inode, _size);
 }
 
+I64 Ext2DirNameLen(CDrive *drive, CExt2DirEntry *de)
+{
+	if (Ext2Info(drive)->filetype)
+		return de->name_len;
+	return de->name_len | de->file_type << 8;
+}
+
+I64 Ext2NameFind(CDrive *drive, I64 dir_ino, U8 *name, I64 len)
+{//Inode number of any kind of entry in a directory, also those that are not listed. 0 if not found.
+	CExt2DirEntry	*de;
+	I64				 dir_size, pos = 0, res = 0;
+	U8				*dir;
+
+	if (!(dir = Ext2DirRead(drive, dir_ino, &dir_size)))
+		return 0;
+	while (pos + 8 <= dir_size)
+	{
+		de = dir + pos;
+		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
+			break;
+		if (de->inode && Ext2DirNameLen(drive, de) == len && 8 + len <= de->rec_len &&
+				!MemCompare(de(U8 *) + sizeof(CExt2DirEntry), name, len))
+		{
+			res = de->inode;
+			break;
+		}
+		pos += de->rec_len;
+	}
+	Free(dir);
+
+	return res;
+}
+
 Bool Ext2FileFind(CDrive *drive, I64 cur_dir_clus, U8 *name, CDirEntry *_res, I64 fuf_flags=0)
 {//$LK,"FUF_JUST_DIRS",A="MN:FUF_JUST_DIRS"$, $LK,"FUF_JUST_FILES",A="MN:FUF_JUST_FILES"$. cur_dir_clus is the directory's inode number.
 	Bool	 res = FALSE, unlock;
@@ -1179,13 +1212,6 @@ U0 Ext2InodeRelease(CDrive *drive, I64 ino, CExt2Inode *inode)
 	Ext2InodeWrite(drive, ino, inode);
 }
 
-I64 Ext2DirNameLen(CDrive *drive, CExt2DirEntry *de)
-{
-	if (Ext2Info(drive)->filetype)
-		return de->name_len;
-	return de->name_len | de->file_type << 8;
-}
-
 U0 Ext2DirRecFill(CDrive *drive, CExt2DirEntry *de, U8 *name, I64 len, I64 ino, I64 ftype)
 {//Set a record's inode, name and type. rec_len is left alone.
 	de->inode		= ino;
@@ -1385,6 +1411,11 @@ I64 Ext2FileWriteIno(CDrive *drive, I64 dir_ino, U8 *name, U8 *buf, I64 size, CD
 	}
 	else
 	{
+		if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
+		{
+			PrintErr("Name used by something that is not a file: \"%s\".\n", name);
+			return 0;
+		}
 		if (!(ino = Ext2InodeAlloc(drive, (dir_ino - 1) / info->sb.s_inodes_per_group, FALSE)))
 		{
 			PrintErr("Disk Full (no free inodes)\n");
@@ -1420,7 +1451,6 @@ I64 Ext2FileWriteIno(CDrive *drive, I64 dir_ino, U8 *name, U8 *buf, I64 size, CD
 I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 {//Make a directory. Returns its inode number, 0 on failure.
 	CExt2Info		*info = Ext2Info(drive);
-	CDirEntry		 de;
 	CExt2Inode		 inode, parent;
 	CExt2DirEntry	*d;
 	I64				 ino;
@@ -1429,7 +1459,7 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 
 	if (!dir_ino)
 		return 0;
-	if (Ext2FileFind(drive, dir_ino, name, &de))
+	if (Ext2NameFind(drive, dir_ino, name, StrLen(name)))
 	{
 		PrintErr("File exists: \"%s\".\n", name);
 		return 0;
