@@ -2,7 +2,7 @@
 //Revision 0 and 1, 1K-4K blocks, direct/indirect/double/triple indirect blocks,
 //linear and hash-indexed (read as linear) directories.
 //Writes replace whole files; a directory that gets modified loses its hash index (EXT2_INDEX_FL).
-//ext3 and ext4 volumes are read-only.  Their journal is not used.
+//ext3 and ext4 volumes are read-only.  Changes that are only in their journal are read from there.
 
 #define EXT2_SUPER_MAGIC			0xEF53
 #define EXT2_ROOT_INO				2
@@ -106,7 +106,11 @@ class CExt2SuperBlk //1024 bytes at byte 1024 of the partition.
 	U8	s_prealloc_blocks,
 		s_prealloc_dir_blocks;
 	U16 s_reserved_gdt_blocks;
-	U8	reserved1[46];
+	U8	s_journal_uuid[16];
+	U32 s_journal_inum,
+		s_journal_dev,
+		s_last_orphan;
+	U8	reserved1[18];
 	U16 s_desc_size; //This and the _hi fields only with the 64bit feature.
 	U8	reserved2[80];
 	U32 s_blocks_count_hi,
@@ -190,6 +194,71 @@ class CExt2DirEntry //Variable length, header only.
 		file_type; //High byte of a 16-bit name_len without the filetype feature.
 }; //Name follows the 8-byte header.
 
+//The journal is a file.  All of its numbers are big-endian.
+#define EXT2_JNL_MAGIC			0xC03B3998
+#define EXT2_JNL_DESCRIPTOR		1 //Tags, one for each of the copied blocks that follow.
+#define EXT2_JNL_COMMIT			2 //End of a transaction. Without it the transaction doesn't count.
+#define EXT2_JNL_SUPER_V1		3
+#define EXT2_JNL_SUPER_V2		4
+#define EXT2_JNL_REVOKE			5 //Blocks whose copies up to this transaction must not be used.
+
+#define EXT2_JNL_INCOMPAT_REVOKE		0x01
+#define EXT2_JNL_INCOMPAT_64BIT			0x02
+#define EXT2_JNL_INCOMPAT_ASYNC_COMMIT	0x04
+#define EXT2_JNL_INCOMPAT_CSUM_V2		0x08
+#define EXT2_JNL_INCOMPAT_CSUM_V3		0x10
+#define EXT2_JNL_INCOMPAT_FAST_COMMIT	0x20
+
+#define EXT2_JNL_TAG_ESCAPE		1 //The copy's first four bytes were EXT2_JNL_MAGIC, and are zero in the journal.
+#define EXT2_JNL_TAG_SAME_UUID	2 //No UUID after the tag.
+#define EXT2_JNL_TAG_LAST		8
+
+#define EXT2_JNL_FC_BLKS_DFT	256
+
+class CExt2JnlHeader //12 bytes
+{
+	U32 h_magic,
+		h_blocktype,
+		h_sequence;
+};
+
+class CExt2JnlSuperBlk:CExt2JnlHeader //1024 bytes, first block of the journal.
+{
+	U32 s_blocksize,
+		s_maxlen,
+		s_first,
+		s_sequence,	//First transaction
+		s_start,	//and its block, 0 = journal is empty.
+		s_errno;
+//EXT2_JNL_SUPER_V2 only:
+	U32 s_feature_compat,
+		s_feature_incompat,
+		s_feature_ro_compat;
+	U8	s_uuid[16];
+	U32 s_nr_users,
+		s_dynsuper,
+		s_max_transaction,
+		s_max_trans_data;
+	U8	s_checksum_type,
+		s_padding2[3];
+	U32 s_num_fc_blks,
+		s_head,
+		s_padding[40],
+		s_checksum;
+	U8	s_users[768];
+};
+
+class CExt2JnlTag //In memory: where the newest copy of a block is.
+{
+	I64 blk,
+		order,
+		src;	//Disk block in the journal, 0 = revoked.
+	U32 seq,
+		csum,
+		flags,
+		pad;
+};
+
 class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
 {
 	CExt2SuperBlk	 sb;
@@ -205,6 +274,11 @@ class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
 					 gdt_blks,
 					 bmp_blk;	//Block number cached in bmp, 0 = none.
 	U8				*bmp;		//One cached bitmap block (write support).
+	CExt2JnlTag		*jnl;		//Blocks to read from the journal instead, sorted by blk.
+	I64				 jnl_cnt,
+					 jnl_csum;	//Checksums in the journal: 0 = none, or version 2 or 3.
+	U32				 jnl_seed,
+					*crc_table;
 	Bool			 filetype,
 					 large_file,
 					 read_only,
@@ -281,11 +355,101 @@ I64 Ext2GroupInoTable(CExt2Info *info, I64 g)
 	return gd->bg_inode_table;
 }
 
+U32 *Ext2CrcTableNew()
+{//For CRC-32C.
+	U32 *res = SysMAlloc(256 * sizeof(U32));
+	I64	 i, j, crc;
+
+	for (i = 0; i < 256; i++)
+	{
+		crc = i;
+		for (j = 0; j < 8; j++)
+			if (crc & 1)
+				crc = crc >> 1 ^ 0x82F63B78;
+			else
+				crc >>= 1;
+		res[i] = crc;
+	}
+
+	return res;
+}
+
+I64 Ext2Crc(CExt2Info *info, I64 crc, U8 *buf, I64 len)
+{
+	U32 *table = info->crc_table;
+
+	while (len > 0)
+	{
+		crc = table[(crc ^ *buf) & 0xFF] ^ crc >> 8;
+		buf++;
+		len--;
+	}
+
+	return crc;
+}
+
+I64 Ext2JnlFind(CExt2Info *info, I64 blk)
+{//Index of the first info->jnl entry for block blk or a later one.
+	I64 lo = 0, hi = info->jnl_cnt, mid;
+
+	while (lo < hi)
+	{
+		mid = (lo + hi) >> 1;
+		if (info->jnl[mid].blk < blk)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	return lo;
+}
+
+Bool Ext2JnlRead(CDrive *drive, U8 *buf, I64 blk, I64 count)
+{//Replace those of the blocks in buf that have a newer copy in the journal.
+	CExt2Info	*info = Ext2Info(drive);
+	CExt2JnlTag	*tag;
+	I64			 i = Ext2JnlFind(info, blk), crc;
+	U32			 seq;
+	U8			*dst;
+
+	while (i < info->jnl_cnt)
+	{
+		tag = &info->jnl[i];
+		if (tag->blk >= blk + count)
+			break;
+		dst = buf + (tag->blk - blk) * info->blk_size;
+		if (!BlkRead(drive, dst, drive->drv_offset + tag->src * info->sects_per_blk, info->sects_per_blk))
+			return FALSE;
+		if (info->jnl_csum)
+		{
+			seq = EndianU32(tag->seq);
+			crc = Ext2Crc(info, Ext2Crc(info, info->jnl_seed, &seq, sizeof(U32)), dst, info->blk_size);
+			if (info->jnl_csum == 2)
+				crc &= 0xFFFF;
+			if (crc != tag->csum)
+			{
+				PrintErr("Damaged block in the journal.\n");
+				return FALSE;
+			}
+		}
+		if (tag->flags & EXT2_JNL_TAG_ESCAPE)
+			*dst(U32 *) = EndianU32(EXT2_JNL_MAGIC);
+		i++;
+	}
+
+	return TRUE;
+}
+
 Bool Ext2BlkRead(CDrive *drive, U8 *buf, I64 blk, I64 count)
 {//Read count ext2 blocks starting at ext2 block blk.
 	CExt2Info *info = Ext2Info(drive);
 
-	return BlkRead(drive, buf, drive->drv_offset + blk * info->sects_per_blk, count * info->sects_per_blk);
+	if (!BlkRead(drive, buf, drive->drv_offset + blk * info->sects_per_blk, count * info->sects_per_blk))
+		return FALSE;
+	if (info->jnl_cnt)
+		return Ext2JnlRead(drive, buf, blk, count);
+
+	return TRUE;
 }
 
 Bool Ext2SuperBlkRead(CDrive *drive, CExt2SuperBlk *sb)
@@ -364,23 +528,17 @@ U0 Ext2Free(CDrive *drive)
 	{
 		Free(info->gdt);
 		Free(info->bmp);
+		Free(info->jnl);
+		Free(info->crc_table);
 		Free(info);
 		Ext2InfoSet(drive, NULL);
 	}
 }
 
-Bool Ext2Init(CDrive *drive)
-{//Load superblock and group descriptors. Returns FALSE (drive unchanged) if not usable ext2.
-	CExt2Info		*info;
-	CExt2SuperBlk	*sb;
-	I64				 gdt_blks;
+U0 Ext2InfoFill(CExt2Info *info)
+{//Set what follows from info->sb.
+	CExt2SuperBlk *sb = &info->sb;
 
-	if (!Ext2Probe(drive))
-		return FALSE;
-	Ext2Free(drive);
-	info = SysCAlloc(sizeof(CExt2Info));
-	sb = &info->sb;
-	Ext2SuperBlkRead(drive, sb);
 	info->blk_size		= 1024 << sb->s_log_block_size;
 	info->sects_per_blk	= info->blk_size >> BLK_SIZE_BITS;
 	info->ptrs_per_blk	= info->blk_size >> 2;
@@ -409,13 +567,73 @@ Bool Ext2Init(CDrive *drive)
 		if (info->ext4 || sb->s_feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL)
 			info->read_only = TRUE;
 	}
-	gdt_blks = (info->groups * info->desc_size + info->blk_size - 1) / info->blk_size;
-	info->gdt = SysCAlloc(gdt_blks * info->blk_size);
-	info->gdt_blks = gdt_blks;
+	info->gdt_blks = (info->groups * info->desc_size + info->blk_size - 1) / info->blk_size;
+}
+
+Bool Ext2GroupsRead(CDrive *drive)
+{//Load the group descriptors.
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 first = info->sb.s_first_data_block + 1;
+
+	Free(info->gdt);
+	info->gdt = SysCAlloc(info->gdt_blks * info->blk_size);
+
+	return first + info->gdt_blks <= info->blocks && Ext2BlkRead(drive, info->gdt, first, info->gdt_blks) &&
+			Ext2GroupsCheck(info);
+}
+
+Bool Ext2SuperBlkReload(CDrive *drive)
+{//The superblock can have a newer copy in the journal, too.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2SuperBlk	*sb;
+	U8				*buf = MAlloc(info->blk_size);
+	I64				 blk = 1024 / info->blk_size; //0, or 1 if blocks are 1K.
+	Bool			 res = FALSE;
+
+	if (Ext2BlkRead(drive, buf, blk, 1))
+	{
+		sb = buf + 1024 % info->blk_size;
+		if (Ext2SuperBlkCheck(drive, sb) && 1024 << sb->s_log_block_size == info->blk_size)
+		{
+			MemCopy(&info->sb, sb, sizeof(CExt2SuperBlk));
+			Ext2InfoFill(info);
+			res = TRUE;
+		}
+	}
+	Free(buf);
+
+	return res;
+}
+
+extern Bool Ext2JnlLoad(CDrive *drive);
+
+Bool Ext2Init(CDrive *drive)
+{//Load superblock and group descriptors. Returns FALSE (drive unchanged) if not usable ext2.
+	CExt2Info	*info;
+	Bool		 dirty, complete, ok;
+
+	if (!Ext2Probe(drive))
+		return FALSE;
+	Ext2Free(drive);
+	info = SysCAlloc(sizeof(CExt2Info));
+	Ext2SuperBlkRead(drive, &info->sb);
+	Ext2InfoFill(info);
 	info->bmp = SysMAlloc(info->blk_size);
 	Ext2InfoSet(drive, info);
-	if (sb->s_first_data_block + 1 + gdt_blks > info->blocks ||
-			!Ext2BlkRead(drive, info->gdt, sb->s_first_data_block + 1, gdt_blks) || !Ext2GroupsCheck(info))
+	ok = Ext2GroupsRead(drive);
+	dirty = info->sb.s_rev_level != EXT2_GOOD_OLD_REV &&
+			info->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER;
+	if (ok && dirty)
+	{
+		complete = Ext2JnlLoad(drive);
+		if (info->jnl_cnt && !(Ext2SuperBlkReload(drive) && Ext2GroupsRead(drive)))
+		{//Those are damaged in the journal: do without it.
+			info->jnl_cnt = 0;
+			complete = FALSE;
+			ok = Ext2SuperBlkReload(drive) && Ext2GroupsRead(drive);
+		}
+	}
+	if (!ok)
 	{
 		Ext2Free(drive);
 		return FALSE;
@@ -423,9 +641,14 @@ Bool Ext2Init(CDrive *drive)
 	drive->root_clus	= EXT2_ROOT_INO;
 	drive->spc			= info->sects_per_blk;
 	drive->fs_type		= FSt_EXT2;
-	if (sb->s_rev_level != EXT2_GOOD_OLD_REV && sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER)
-		"%C: was not shut down cleanly. Its newest changes may be missing or damaged here.\n"
-		"Mount it in Linux once to complete them.\n", Drive2Letter(drive);
+	if (dirty)
+	{
+		"%C: was not shut down cleanly. ", Drive2Letter(drive);
+		if (complete)
+			"Its newest changes are read from the journal.\n";
+		else
+			"Its newest changes may be missing or damaged here.\nMount it in Linux once to complete them.\n";
+	}
 
 	return TRUE;
 }
@@ -442,6 +665,18 @@ Bool Ext2InodeRead(CDrive *drive, I64 ino, CExt2Inode *res)
 	group	= (ino - 1) / info->sb.s_inodes_per_group;
 	idx		= (ino - 1) % info->sb.s_inodes_per_group;
 	byte	= idx * info->inode_size;
+	if (info->jnl_cnt)
+	{//The whole block, because it can be in the journal.
+		buf = MAlloc(info->blk_size);
+		if (!Ext2BlkRead(drive, buf, Ext2GroupInoTable(info, group) + byte / info->blk_size, 1))
+		{
+			Free(buf);
+			return FALSE;
+		}
+		MemCopy(res, buf + byte % info->blk_size, sizeof(CExt2Inode));
+		Free(buf);
+		return TRUE;
+	}
 	sect	= drive->drv_offset + Ext2GroupInoTable(info, group) * info->sects_per_blk + byte >> BLK_SIZE_BITS;
 	buf		= MAlloc(BLK_SIZE);
 	if (!BlkRead(drive, buf, sect, 1))
@@ -662,6 +897,291 @@ U8 *Ext2InodeDataRead(CDrive *drive, CExt2Inode *inode, I64 *_size=NULL)
 	return buf;
 }
 
+//------------------------------------------------------------------------------------------------
+//The journal of ext3 and ext4 has copies of blocks that were changed, grouped in transactions.  After an unclean
+//shutdown some of them may not have reached their place.  The disk is not changed here: $LK,"Ext2JnlLoad",A="MN:Ext2JnlLoad"$() finds
+//the newest copy of each block, and $LK,"Ext2BlkRead",A="MN:Ext2BlkRead"$() reads that instead.
+
+class CExt2Jnl //While reading the journal.
+{
+	CDrive		*drive;
+	CExt2Inode	 inode;
+	CExt2Map	 map;
+	I64			 first,
+				 last,	//End of the part that is used as a ring.
+				 pos;
+	CExt2JnlTag	*tags;
+	I64			 n, cap;
+};
+
+I64 Ext2JnlDiskBlk(CExt2Jnl *j, I64 jblk)
+{//Disk block of a journal block.
+	I64 res = Ext2BlkMap(j->drive, &j->inode, jblk, &j->map);
+
+	if (!(0 < res < Ext2Info(j->drive)->blocks))
+		throw('Ext2');
+
+	return res;
+}
+
+I64 Ext2JnlNext(CExt2Jnl *j)
+{//Disk block at the current position, which moves on.
+	I64 res = Ext2JnlDiskBlk(j, j->pos);
+
+	j->pos++;
+	if (j->pos >= j->last)
+		j->pos = j->first;
+
+	return res;
+}
+
+CExt2JnlTag *Ext2JnlTagAdd(CExt2Jnl *j, I64 blk, I64 trans, Bool revoke)
+{
+	CExt2JnlTag *tmp;
+
+	if (!(0 <= blk < Ext2Info(j->drive)->blocks))
+		throw('Ext2');
+	if (j->n == j->cap)
+	{
+		j->cap = MaxI64(256, j->cap * 2);
+		tmp = MAlloc(j->cap * sizeof(CExt2JnlTag));
+		MemCopy(tmp, j->tags, j->n * sizeof(CExt2JnlTag));
+		Free(j->tags);
+		j->tags = tmp;
+	}
+	tmp = &j->tags[j->n];
+	MemSet(tmp, 0, sizeof(CExt2JnlTag));
+	tmp->blk = blk;
+	tmp->order = (trans * 2 + revoke) << 32 + j->n; //A revoke counts for its own transaction, too.
+	j->n++;
+
+	return tmp;
+}
+
+I64 Ext2JnlTagCompare(CExt2JnlTag *t1, CExt2JnlTag *t2)
+{
+	if (t1->blk != t2->blk)
+		return t1->blk - t2->blk;
+	return t1->order - t2->order;
+}
+
+Bool Ext2JnlCsumCheck(CExt2Info *info, U8 *buf, I64 csum_pos, I64 size)
+{//Is the checksum in a journal block right? It is made with zero in its own place.
+	U32		*csum = buf + csum_pos, old = *csum;
+	Bool	 res;
+
+	if (!info->jnl_csum)
+		return TRUE;
+	*csum = 0;
+	res = Ext2Crc(info, info->jnl_seed, buf, size) == EndianU32(old);
+	*csum = old;
+
+	return res;
+}
+
+Bool Ext2JnlSuperRead(CExt2Jnl *j, CExt2JnlSuperBlk *jsb)
+{//Find the journal and read its first block to jsb, which has room for a whole one. FALSE if not usable.
+	CExt2Info	*info = Ext2Info(j->drive);
+	I64			 maxlen;
+
+	if (!info->sb.s_journal_inum || !Ext2InodeRead(j->drive, info->sb.s_journal_inum, &j->inode) ||
+			j->inode.i_mode & EXT2_S_IFMT != EXT2_S_IFREG)
+		return FALSE;
+	if (!Ext2BlkRead(j->drive, jsb, Ext2JnlDiskBlk(j, 0), 1) || EndianU32(jsb->h_magic) != EXT2_JNL_MAGIC)
+		return FALSE;
+	if (EndianU32(jsb->h_blocktype) == EXT2_JNL_SUPER_V1)
+	{
+		jsb->s_feature_compat	= 0;
+		jsb->s_feature_incompat	= 0;
+	}
+	else if (EndianU32(jsb->h_blocktype) != EXT2_JNL_SUPER_V2)
+		return FALSE;
+	maxlen = EndianU32(jsb->s_maxlen);
+
+	return EndianU32(jsb->s_blocksize) == info->blk_size && 1 <= EndianU32(jsb->s_first) < maxlen &&
+			maxlen <= Ext2InodeSize(j->drive, &j->inode) / info->blk_size;
+}
+
+Bool Ext2JnlDescRead(CExt2Jnl *j, U8 *buf, I64 features, I64 trans, I64 seq)
+{//Add the tags of a descriptor block. FALSE if it is damaged.
+	CExt2Info	*info = Ext2Info(j->drive);
+	CExt2JnlTag	*tag;
+	I64			 pos = sizeof(CExt2JnlHeader), tag_size = 8, end = info->blk_size, blk, flags;
+
+	if (info->jnl_csum == 3)
+		tag_size = 16;
+	else
+	{
+		if (features & EXT2_JNL_INCOMPAT_64BIT)
+			tag_size += 4;
+		if (info->jnl_csum == 2)
+			tag_size += 2;
+	}
+	if (info->jnl_csum)
+		end -= sizeof(U32);
+	if (!Ext2JnlCsumCheck(info, buf, info->blk_size - sizeof(U32), info->blk_size))
+		return FALSE;
+	do
+	{
+		if (pos + tag_size > end)
+			return FALSE; //The last one is always marked, even if the block is full.
+		blk		= EndianU32(*(buf + pos)(U32 *));
+		flags	= EndianU16(*(buf + pos + 6)(U16 *));
+		if (features & EXT2_JNL_INCOMPAT_64BIT)
+			blk |= EndianU32(*(buf + pos + 8)(U32 *)) << 32;
+		tag = Ext2JnlTagAdd(j, blk, trans, FALSE);
+		tag->src	= Ext2JnlNext(j);
+		tag->seq	= seq;
+		tag->flags	= flags;
+		if (info->jnl_csum == 3)
+			tag->csum = EndianU32(*(buf + pos + 12)(U32 *));
+		else if (info->jnl_csum == 2)
+			tag->csum = EndianU16(*(buf + pos + 4)(U16 *));
+		pos += tag_size;
+		if (!(flags & EXT2_JNL_TAG_SAME_UUID))
+			pos += 16;
+	}
+	while (!(flags & EXT2_JNL_TAG_LAST));
+
+	return TRUE;
+}
+
+Bool Ext2JnlRevokeRead(CExt2Jnl *j, U8 *buf, I64 features, I64 trans)
+{//Add the blocks of a revoke block. FALSE if it is damaged.
+	CExt2Info	*info = Ext2Info(j->drive);
+	I64			 pos = sizeof(CExt2JnlHeader) + sizeof(U32), end = EndianU32(*(buf + sizeof(CExt2JnlHeader))(U32 *)), blk;
+
+	if (end > info->blk_size || !Ext2JnlCsumCheck(info, buf, info->blk_size - sizeof(U32), info->blk_size))
+		return FALSE;
+	if (features & EXT2_JNL_INCOMPAT_64BIT)
+		while (pos + 8 <= end)
+		{
+			blk = EndianU64(*(buf + pos)(U64 *));
+			Ext2JnlTagAdd(j, blk, trans, TRUE);
+			pos += 8;
+		}
+	else
+		while (pos + 4 <= end)
+		{
+			blk = EndianU32(*(buf + pos)(U32 *));
+			Ext2JnlTagAdd(j, blk, trans, TRUE);
+			pos += 4;
+		}
+
+	return TRUE;
+}
+
+Bool Ext2JnlWalk(CExt2Jnl *j, CExt2JnlSuperBlk *jsb, U8 *buf, I64 *_n)
+{//Go through the transactions, oldest first. *_n is the number of tags that belong to complete ones.
+//FALSE if there may be more changes than were found.
+	CExt2Info		*info = Ext2Info(j->drive);
+	CExt2JnlHeader	*h = buf;
+	I64				 features = EndianU32(jsb->s_feature_incompat), seq = EndianU32(jsb->s_sequence), trans = 0,
+					 i, maxlen = EndianU32(jsb->s_maxlen), fc_blks;
+	Bool			 res = TRUE, ok;
+
+	if (features & EXT2_JNL_INCOMPAT_CSUM_V3)
+		info->jnl_csum = 3;
+	else if (features & EXT2_JNL_INCOMPAT_CSUM_V2)
+		info->jnl_csum = 2;
+	if (info->jnl_csum)
+	{
+		info->crc_table = Ext2CrcTableNew;
+		info->jnl_seed = 0xFFFFFFFF;
+		if (!Ext2JnlCsumCheck(info, jsb, offset(CExt2JnlSuperBlk.s_checksum), sizeof(CExt2JnlSuperBlk)))
+			return FALSE;
+		info->jnl_seed = Ext2Crc(info, 0xFFFFFFFF, jsb->s_uuid, 16);
+	}
+	else if (features & EXT2_JNL_INCOMPAT_ASYNC_COMMIT)
+		res = FALSE; //Can't tell if the last transaction is complete.
+	j->first = EndianU32(jsb->s_first);
+	j->last = maxlen;
+	if (features & EXT2_JNL_INCOMPAT_FAST_COMMIT)
+	{//The end of the journal has changes in another format, which are not read.
+		res = FALSE;
+		if (!(fc_blks = EndianU32(jsb->s_num_fc_blks)))
+			fc_blks = EXT2_JNL_FC_BLKS_DFT;
+		j->last -= fc_blks;
+	}
+	j->pos = EndianU32(jsb->s_start);
+	if (!j->pos)
+		return res;
+	if (!(j->first <= j->pos < j->last))
+		return FALSE;
+	for (i = 0; i < maxlen; i++)
+	{
+		if (!Ext2BlkRead(j->drive, buf, Ext2JnlNext(j), 1))
+			return FALSE;
+		if (EndianU32(h->h_magic) != EXT2_JNL_MAGIC || EndianU32(h->h_sequence) != seq)
+			break; //The normal end
+		ok = FALSE;
+		switch (EndianU32(h->h_blocktype))
+		{
+			case EXT2_JNL_DESCRIPTOR:
+				ok = Ext2JnlDescRead(j, buf, features, trans, seq);
+				break;
+
+			case EXT2_JNL_REVOKE:
+				ok = Ext2JnlRevokeRead(j, buf, features, trans);
+				break;
+
+			case EXT2_JNL_COMMIT:
+				if (ok = Ext2JnlCsumCheck(info, buf, 16, info->blk_size))
+				{
+					*_n = j->n;
+					trans++;
+					seq = (seq + 1) & 0xFFFFFFFF;
+				}
+				break;
+		}
+		if (!ok)
+			return FALSE;
+	}
+
+	return res;
+}
+
+Bool Ext2JnlLoad(CDrive *drive)
+{//Set info->jnl to the blocks that are newer in the journal. FALSE if some may be missing.
+	CExt2Info	*info = Ext2Info(drive);
+	CExt2Jnl	 j;
+	U8			*buf = MAlloc(info->blk_size), *jsb = MAlloc(info->blk_size);
+	I64			 i, n = 0;
+	Bool		 res;
+
+	MemSet(&j, 0, sizeof(CExt2Jnl));
+	j.drive = drive;
+	Ext2MapInit(&j.map);
+	try
+		res = Ext2JnlSuperRead(&j, jsb) && !(EndianU32(jsb(CExt2JnlSuperBlk *)->s_feature_incompat) &
+				~(EXT2_JNL_INCOMPAT_REVOKE | EXT2_JNL_INCOMPAT_64BIT | EXT2_JNL_INCOMPAT_ASYNC_COMMIT |
+				EXT2_JNL_INCOMPAT_CSUM_V2 | EXT2_JNL_INCOMPAT_CSUM_V3 | EXT2_JNL_INCOMPAT_FAST_COMMIT)) &&
+				Ext2JnlWalk(&j, jsb, buf, &n);
+	catch
+	{
+		Fs->catch_except = TRUE;
+		res = FALSE;
+	}
+	Ext2MapFree(&j.map);
+	Free(buf);
+	Free(jsb);
+	if (n)
+	{
+		QuickSort(j.tags, n, sizeof(CExt2JnlTag), &Ext2JnlTagCompare);
+		info->jnl = SysMAlloc(n * sizeof(CExt2JnlTag));
+		for (i = 0; i < n; i++) //Only the newest of each block, unless it is a revoke.
+			if ((i == n - 1 || j.tags[i + 1].blk != j.tags[i].blk) && j.tags[i].src)
+			{
+				MemCopy(&info->jnl[info->jnl_cnt], &j.tags[i], sizeof(CExt2JnlTag));
+				info->jnl_cnt++;
+			}
+	}
+	Free(j.tags);
+
+	return res;
+}
+
+//------------------------------------------------------------------------------------------------
 CDate Ext2Unix2CDate(I64 t)
 {//Unix seconds to CDate. See $LK,"Date2Struct",A="MN:Date2Struct"$().
 	CDate cdt;
