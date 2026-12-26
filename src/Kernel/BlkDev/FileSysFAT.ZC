@@ -93,6 +93,7 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		br->sects_per_fat			= l;
 		br->root_clus				= 2;
 		br->file_system_info_sect	= 1;
+		br->backup_boot_sect		= 6;
 		br->log_drive_num			= 0x80;
 		br->ext_signature			= 0x29;
 		br->serial_num				= RandU32;
@@ -120,6 +121,8 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		ClusAlloc(drive, 0, 1, FALSE); //Alloc #1
 		br->root_clus = ClusAlloc(drive, 0, 1, FALSE);
 		BlkWrite(drive, br, drive->drv_offset, 1);
+		BlkWrite(drive, br, drive->drv_offset + br->backup_boot_sect, 1);
+		BlkWrite(drive, fis, drive->drv_offset + br->backup_boot_sect + br->file_system_info_sect, 1);
 		FAT32Init(drive);
 		DriveUnlock(drive);
 	}
