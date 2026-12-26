@@ -86,6 +86,11 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 					AHCIAtaBlksRead(bd, &mbr, 0, 1);
 					break;
 				}
+				if (BlkDevIsGPT(bd))
+				{
+					res = BlkDevGPTAdd(bd, prt_num, make_free);
+					break;
+				}
 				offset = 0;
 				ext_base = INVALID_CLUS;
 				while (prt_num < 0 || num <= prt_num)

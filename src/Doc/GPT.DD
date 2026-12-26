@@ -1,0 +1,30 @@
+$WW,1$$FG,5$$TX+CX,"GPT Disks"$$FG$
+
+A $FG,2$GUID Partition Table$FG$ is the partition table of most disks set up for $FG,2$UEFI$FG$. $LK,"Mount",A="MN:Mount"$() finds the partitions on a GPT disk and gives them drive letters, like on an MBR disk. The code is in $LK,"::/Kernel/BlkDev/DiskGPT.ZC"$.
+
+ZealOS never changes the partition table.  Make the partitions with another operating system.
+
+$FG,5$Partitions$FG$
+* The file system is recognized by its contents, not by the partition type: $FG,2$FAT32$FG$, $LK,"RedSea",A="FI:::/Doc/RedSea.DD"$ and $LK,"ext2",A="FI:::/Doc/Ext2.DD"$.  So $LK,"Format",A="MN:Format"$() doesn't change the type.
+
+* Only these types are opened and can be formatted: EFI System, Microsoft Basic Data, Linux file system, Linux root (x86-64), /home, /srv and extended boot.  Others, like RAID, LVM and encrypted partitions, get a letter and show as $FG,2$UNKNOWN$FG$.
+
+* The partition number that $LK,"Mount",A="MN:Mount"$() asks for is the place in the table, starting at 0.  Linux starts at 1.
+
+* If the table at the start of the disk is damaged, the backup at the end is used.  If both are, nothing is mounted.
+
+* There are ten letters for hard drive partitions, $FG,2$C$FG$-$FG,2$L$FG$.  Partitions beyond that are left out.
+
+$FG,5$Booting$FG$
+Use $FG,2$UEFI$FG$ and $FG,2$Limine$FG$.  The $FG,2$BIOS$FG$ version of $FG,2$Limine$FG$ is not installed on a GPT disk, because it would overwrite the partition table.
+
+When the installer puts ZealOS on an ext2 partition, it asks for a $FG,2$FAT32$FG$ boot partition.  That can be the disk's EFI partition.
+
+$BK,1$WARNING:$BK,0$	If other systems use the EFI partition, too, don't let the installer format it.  It has their boot loaders.
+
+$FG,2$/EFI/BOOT/BOOTX64.EFI$FG$ and $FG,2$BOOTIA32.EFI$FG$ are replaced.  If the partition had them already, they are kept with $FG,2$.OLD$FG$ added to the name.
+
+$FG,5$Tools$FG$
+* $LK,"BootMHDIns",A="MN:BootMHDIns"$() and $LK,"BootMHDOldWrite",A="MN:BootMHDOldWrite"$() change only the boot code in block zero.  $LK,"BootMHDZero",A="MN:BootMHDZero"$() refuses.
+
+* $LK,"DiskPart",A="MN:DiskPart"$() erases the whole disk, and makes it an MBR disk.

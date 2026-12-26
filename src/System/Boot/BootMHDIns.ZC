@@ -43,7 +43,7 @@ public U0 BootMHDOldWrite(U8 src_drive, U8 dst_drive)
 //writes it to the MBR of the drive with dst partition.
 // If OldMBR.BIN size > BLK_SIZE, writes to post-MBR gap.
 	CBlkDev		*bd = Letter2BlkDev(dst_drive);
-	CMasterBoot	*mbr;
+	CMasterBoot	*mbr, cur_mbr;
 	I64			 size;
 
 	Drive(src_drive);
@@ -52,7 +52,15 @@ public U0 BootMHDOldWrite(U8 src_drive, U8 dst_drive)
 	{
 //Bypass partition bounds-checking
 		BlkDevLock(bd);
-		AHCIAtaBlksWrite(bd, mbr, 0, size / BLK_SIZE);
+		if (BlkDevIsGPT(bd))
+		{//Only the boot code: the partition table is in the blocks after the MBR.
+			AHCIAtaBlksRead(bd, &cur_mbr, 0, 1);
+			if (size >= BLK_SIZE)
+				MemCopy(&cur_mbr, mbr, sizeof(CMasterBoot.code));
+			AHCIAtaBlksWrite(bd, &cur_mbr, 0, 1);
+		}
+		else
+			AHCIAtaBlksWrite(bd, mbr, 0, size / BLK_SIZE);
 		BlkDevUnlock(bd);
 	}
 	Free(mbr);
@@ -72,7 +80,10 @@ public U0 BootMHDZero(U8 dst_drive)
 	MemSet(&mbr, 0, BLK_SIZE);
 //Bypass partition bounds-checking
 	BlkDevLock(bd);
-	AHCIAtaBlksWrite(bd, &mbr, 0, 1);
+	if (BlkDevIsGPT(bd))
+		PrintErr("This is a GPT disk: its partitions would be lost.\n");
+	else
+		AHCIAtaBlksWrite(bd, &mbr, 0, 1);
 	BlkDevUnlock(bd);
 }
 
