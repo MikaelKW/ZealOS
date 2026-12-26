@@ -477,6 +477,8 @@ U0 FAT32FreeClus(CDrive *drive, I64 c)
 			while (0 < c < 0x0FFFFFF8);
 
 			DriveFATBlkClean(drive, 0);
+			LBtr(&drive->fat_blk_dirty, 0);
+			drive->cur_fat_blk_num = -1; //Read the second FAT anew. The first one's blk in memory has lost the chain.
 
 			c = saved_c;
 			do
