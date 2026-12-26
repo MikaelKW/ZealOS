@@ -1077,7 +1077,10 @@ Bool FAT32MkDir(CDrive *drive, U8 *cur_dir, U8 *name, I64 entry_count)
 		*d_native.name		= '.';
 		d_native.name[1]	= '.';
 		d_native.name[2]	= 0;
-		d_native.clus		= cur_dir_clus;
+		if (cur_dir_clus == drive->root_clus)
+			d_native.clus	= 0; //In FAT32, ".." is 0 when it's the root dir.
+		else
+			d_native.clus	= cur_dir_clus;
 		d_native.size		= 0;
 		d_native.datetime	= Now;
 		FAT32DirFill(dFAT, &d_native, NULL, drive->fat32_local_time_offset);
