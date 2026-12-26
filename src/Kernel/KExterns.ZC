@@ -15,6 +15,7 @@ extern I64 MemBIOSTotal();
 
 extern I64		 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free);
 extern CBlkDev	*BlkDevCheck(CBlkDev *bd, Bool except=TRUE);
+extern U0		 BlkDevDel(CBlkDev *bd);
 extern Bool		 BlkDevLock(CBlkDev *bd);
 extern CBlkDev	*BlkDevNextFreeSlot(U8 first_drive_let, I64 type);
 extern Bool		 BlkDevUnlock(CBlkDev *bd, Bool reset=FALSE);

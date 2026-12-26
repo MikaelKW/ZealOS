@@ -141,6 +141,9 @@ public I64 SATARep(I64 bd_type=BDT_NULL)
 	else
 		"blkdev.ahci_hba is NULL !\n\n";
 
+	if (show_ata)
+		CallExtStr("SASRep"); //By name, because an older kernel that compiles this one doesn't have it.
+
 	return num;
 }
 
@@ -228,7 +231,7 @@ U8 Mount2(U8 boot_drive_let, CDoc *_doc, Bool _caller_is_prtdisk)
 					while ((type == BDT_ATAPI && AHCIPortSignatureGet(Str2I64(port_str)) != AHCI_PxSIG_ATAPI	||
 							type == BDT_ATA   && AHCIPortSignatureGet(Str2I64(port_str)) != AHCI_PxSIG_ATA		||
 							type == BDT_ATA   && !*port_str														||
-							0 > Str2I64(port_str) || Str2I64(port_str) > num_hints - 1
+							0 > Str2I64(port_str) || num_hints - 1 < Str2I64(port_str) < SAS_PORT_BASE
 						   ) && (type != BDT_ATAPI || !boot_drive_let));
 
 					port = Str2I64(port_str);
@@ -236,7 +239,12 @@ U8 Mount2(U8 boot_drive_let, CDoc *_doc, Bool _caller_is_prtdisk)
 			}
 			DocPrint(doc, "\"bd = BlkDevNextFreeSlot('%C', %d);\n\";\n", drv_let, type);
 			DocPrint(doc, "bd = BlkDevNextFreeSlot(\'%C\', %d);\n", drv_let, type);
-			if (port != -1 && *port_str)
+			if (port >= SAS_PORT_BASE)
+			{
+				DocPrint(doc, "\"SASPortInit(bd, %d);\n\";\n", port);
+				DocPrint(doc, "SASPortInit(bd, %d);\n", port);
+			}
+			else if (port != -1 && *port_str)
 			{
 				DocPrint(doc, "\"AHCIPortInit(bd, &blkdev.ahci_hba->ports[%d], %d);\n\";\n", port, port);
 				DocPrint(doc, "AHCIPortInit(bd, &blkdev.ahci_hba->ports[%d], %d);\n", port, port);

@@ -135,6 +135,8 @@ I64 AHCIPortSignatureGet(I64 port_num)
 {
 	CAHCIPort *port;
 
+	if (SASPortDisk(port_num))
+		return AHCI_PxSIG_ATA; //A hard drive
 	if (port_num < 0 || port_num > AHCI_MAX_PORTS)
 		return NULL;
 
@@ -729,6 +731,8 @@ I64 AHCIAtaBlksRead(CBlkDev *bd, U8 *buf, I64 blk, I64 count)
 	I64 byte_count = 0;
 	if (!count)
 		return 0;
+	if (bd->sas_disk)
+		return SASBlksRW(bd, buf, blk, count, FALSE);
 	if (count <= AHCI_PRDT_MAX_BLOCKS)
 	{
 		return AHCIAtaBlksRW(bd, buf, blk, count, FALSE);
@@ -756,6 +760,8 @@ I64 AHCIAtaBlksWrite(CBlkDev *bd, U8 *buf, I64 blk, I64 count)
 
 	if (!count)
 		return 0;
+	if (bd->sas_disk)
+		return SASBlksRW(bd, buf, blk, count, TRUE);
 	if (count <= AHCI_PRDT_MAX_BLOCKS)
 	{
 		return AHCIAtaBlksRW(bd, buf, blk, count, TRUE);
@@ -784,6 +790,11 @@ U0 AHCIAtaFlush(CBlkDev *bd)
 	I64				 cmd_slot;
 	Bool			 unlock;
 
+	if (bd->sas_disk)
+	{
+		SASFlush(bd);
+		return;
+	}
 	if (port->signature != AHCI_PxSIG_ATA)
 	{
 		SysErr("AHCI: Drive is not an ATA drive!\n");
@@ -1039,6 +1050,9 @@ Bool AHCIAtaInit(CBlkDev *bd)
 	Bool			unlock, okay = FALSE;
 	CPortCmdHeader *cmd_header, *cmd_header_base;
 	I64				i;
+
+	if (bd->sas_disk)
+		return TRUE; //$LK,"SASPortInit",A="MN:SASPortInit"$() did it.
 
 	if (!bd->ahci_port)
 		return FALSE;

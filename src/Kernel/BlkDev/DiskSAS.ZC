@@ -1,0 +1,1028 @@
+/*LSI SAS2 disk controllers: SAS 9200, 9210, 9211, 9207 and others with a SAS2008, SAS2308 or
+similar chip. They speak "MPT 2.0": The chip has its own firmware, which finds the disks.
+We send it messages (a request frame for each SCSI command) and get the answers in a queue.
+
+One command at a time, without interrupts. SATA disks on the controller take SCSI commands
+as well, the firmware translates them.
+*/
+
+CSASCtrl *sas_ctrl = NULL;
+
+U32 SASRegRead(I64 rg)
+{
+	return *(sas_ctrl->regs + rg)(U32 *);
+}
+
+U0 SASRegWrite(I64 rg, U32 val)
+{
+	*(sas_ctrl->regs + rg)(U32 *) = val;
+}
+
+Bool SASRegWait(I64 rg, I64 mask, I64 val, F64 seconds)
+{//Wait until the masked bits of a register have this value.
+	F64 timeout = tS + seconds;
+
+	while (SASRegRead(rg) & mask != val)
+	{
+		if (tS > timeout)
+			return FALSE;
+		Yield;
+	}
+
+	return TRUE;
+}
+
+Bool SASHardReset()
+{//Restart the controller's firmware.
+	U8	keys[7];
+	I64	i, tries = 0;
+
+	keys[0] = 0;
+	keys[1] = 0xF;
+	keys[2] = 0x4;
+	keys[3] = 0xB;
+	keys[4] = 0x2;
+	keys[5] = 0x7;
+	keys[6] = 0xD;
+	do
+	{//The diagnostic register can only be written after these keys.
+		if (tries++ == 20)
+			return FALSE;
+		for (i = 0; i < 7; i++)
+			SASRegWrite(SASR_WRITE_SEQ, keys[i]);
+		Sleep(100);
+	}
+	while (!(SASRegRead(SASR_HOST_DIAG) & SAS_DIAGF_WRITE_ENABLE));
+
+	SASRegWrite(SASR_HOST_DIAG, SASRegRead(SASR_HOST_DIAG) | SAS_DIAGF_RESET);
+	Sleep(300); //No register may be read in this time.
+	if (!SASRegWait(SASR_HOST_DIAG, SAS_DIAGF_RESET, 0, 300))
+		return FALSE;
+	SASRegWrite(SASR_WRITE_SEQ, 0);
+
+	return SASRegWait(SASR_DOORBELL, SAS_STATE_MASK, SAS_STATE_READY, 120);
+}
+
+Bool SASReady()
+{//Bring the controller to the "ready" state, whatever it did before.
+	I64 state;
+	F64 timeout = tS + 60;
+
+	while (!((state = SASRegRead(SASR_DOORBELL)) & SAS_STATE_MASK) && tS < timeout)
+		Yield; //Its firmware is starting.
+	if (state == 0xFFFFFFFF)
+		return FALSE; //Nobody there.
+	SASRegWrite(SASR_INT_MASK, 0xFFFFFFFF);
+	if (state & SAS_STATE_MASK == SAS_STATE_READY && !(state & SAS_DOORBELLF_USED))
+		return TRUE;
+
+	if (state & SAS_STATE_MASK == SAS_STATE_OPERATIONAL)
+	{//The BIOS or an earlier ZealOS used it.
+		SASRegWrite(SASR_DOORBELL, SAS_DOORBELL_UNIT_RESET);
+		if (SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL_BUSY, 0, 15) &&
+			SASRegWait(SASR_DOORBELL, SAS_STATE_MASK, SAS_STATE_READY, 15))
+			return TRUE;
+	}
+
+	return SASHardReset;
+}
+
+Bool SASHandshake(U32 *req, I64 req_size, U16 *reply, I64 reply_size)
+{//Send a message through the doorbell register. For the time before there are queues.
+	I64 i, count, val;
+
+	SASRegWrite(SASR_INT_STATUS, 0);
+	if (SASRegRead(SASR_DOORBELL) & SAS_DOORBELLF_USED)
+		return FALSE;
+	SASRegWrite(SASR_DOORBELL, SAS_DOORBELL_HANDSHAKE | (req_size / 4) << 16);
+	if (!SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL, SAS_INTF_DOORBELL, 5))
+		return FALSE;
+	SASRegWrite(SASR_INT_STATUS, 0);
+	if (!SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL_BUSY, 0, 5))
+		return FALSE;
+	for (i = 0; i < req_size / 4; i++)
+	{
+		SASRegWrite(SASR_DOORBELL, req[i]);
+		if (!SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL_BUSY, 0, 5))
+			return FALSE;
+	}
+
+	MemSet(reply, 0, reply_size);
+	count = 2;
+	for (i = 0; i < count; i++)
+	{//The reply comes in pieces of 16 bits.
+		if (!SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL, SAS_INTF_DOORBELL, 30))
+			return FALSE;
+		val = SASRegRead(SASR_DOORBELL) & 0xFFFF;
+		SASRegWrite(SASR_INT_STATUS, 0);
+		if (i < reply_size / 2)
+			reply[i] = val;
+		if (i == 1)
+			count = (val & 0xFF) * 2; //Its size in units of 32 bits.
+	}
+	SASRegWait(SASR_INT_STATUS, SAS_INTF_DOORBELL, SAS_INTF_DOORBELL, 5);
+	SASRegWrite(SASR_INT_STATUS, 0);
+
+	return SASRegWait(SASR_DOORBELL, SAS_DOORBELLF_USED, 0, 5);
+}
+
+U8 *SASFrame(I64 tag)
+{//Empty request frame
+	U8 *res = sas_ctrl->req_frames + tag * sas_ctrl->req_size;
+
+	MemSet(res, 0, SAS_REQ_SIZE);
+
+	return res;
+}
+
+U8 *SASReply(I64 tag)
+{//Where $LK,"SASReplyWait",A="MN:SASReplyWait"$() puts the details of an answer.
+	return sas_ctrl->replies + tag * SAS_REPLY_SIZE;
+}
+
+U0 SASPost(I64 desc_type, I64 dev_handle, I64 tag)
+{//Tell the controller that the request frame of this tag is ready.
+	sas_ctrl->results[tag] = SAS_REPLY_NONE;
+	SASRegWrite(SASR_REQ_POST_LOW, tag << 16 | desc_type);
+	SASRegWrite(SASR_REQ_POST_HIGH, dev_handle << 16);
+}
+
+I64 SASReplyWait(I64 wait_tag, F64 seconds)
+{//Wait for the answer to the request of this tag. Answers to the others are kept, too. Returns a SAS_REPLY_ number.
+	CSASCtrl	*sas = sas_ctrl;
+	F64			 start = tS;
+	I64			 type, tag, frame;
+	U64			*desc;
+
+	while (sas->results[wait_tag] == SAS_REPLY_NONE)
+	{
+		desc = &sas->post_queue[sas->post_idx];
+		if (desc->u32[0] != 0xFFFFFFFF && desc->u32[1] != 0xFFFFFFFF)
+		{
+			type  = desc->u8[0] & 0xF;
+			tag   = desc->u16[1];
+			frame = desc->u32[1];
+			if (type == SAS_DESC_ADDR_REPLY && frame)
+			{
+				if (tag < SAS_TAGS_NUM)
+					MemCopy(SASReply(tag), frame, SAS_REPLY_SIZE);
+				//Give the frame back.
+				sas->free_queue[sas->free_idx] = frame;
+				if (++sas->free_idx == SAS_FREE_QUEUE_DEPTH)
+					sas->free_idx = 0;
+				SASRegWrite(SASR_REPLY_FREE_IDX, sas->free_idx);
+			}
+			*desc = -1;
+			if (++sas->post_idx == SAS_POST_QUEUE_DEPTH)
+				sas->post_idx = 0;
+			SASRegWrite(SASR_REPLY_POST_IDX, sas->post_idx);
+			if (tag < SAS_TAGS_NUM)
+			{
+				if (type == SAS_DESC_ADDR_REPLY)
+					sas->results[tag] = SAS_REPLY_FRAME;
+				else
+					sas->results[tag] = SAS_REPLY_GOOD;
+			}
+		}
+		else if (tS > start + seconds ||
+				tS > start + 1 && SASRegRead(SASR_DOORBELL) & SAS_STATE_MASK != SAS_STATE_OPERATIONAL)
+			break;
+		else
+			Yield;
+	}
+
+	return sas->results[wait_tag];
+}
+
+I64 SASCtrlRequest(I64 desc_type)
+{//Send the request in the frame of SAS_CTRL_TAG and wait for the answer. Returns a SAS_REPLY_ number.
+	if (sas_ctrl->flags & SASF_RESET_NEEDED)
+		return SAS_REPLY_NONE;
+	if (SASRegRead(SASR_DOORBELL) & SAS_STATE_MASK == SAS_STATE_OPERATIONAL)
+	{
+		SASPost(desc_type, 0, SAS_CTRL_TAG);
+		if (SASReplyWait(SAS_CTRL_TAG, 30) != SAS_REPLY_NONE)
+			return sas_ctrl->results[SAS_CTRL_TAG];
+	}
+	sas_ctrl->flags |= SASF_RESET_NEEDED; //It could still write to our memory, so it must be reset before the next request.
+
+	return SAS_REPLY_NONE;
+}
+
+Bool SASConfigPageRead(I64 ext_type, I64 page_num, I64 page_addr, U8 *buf, I64 size)
+{//Read an extended configuration page: what the firmware knows about its devices.
+	CSASConfigReq	*req;
+	CSASConfigReply	*reply = SASReply(SAS_CTRL_TAG);
+	I64				 action, page_size;
+
+	for (action = SAS_CONFIG_HEADER; action <= SAS_CONFIG_READ; action++)
+	{
+		req				= SASFrame(SAS_CTRL_TAG);
+		req->action		= action;
+		req->function	= SAS_FUN_CONFIG;
+		req->ext_type	= ext_type;
+		req->page_num	= page_num;
+		req->page_type	= SAS_CONFIG_PAGE_EXTENDED;
+		req->page_addr	= page_addr;
+		if (action == SAS_CONFIG_HEADER)
+			req->sge.flags_size = SAS_SGE_FLAGS;
+		else
+		{//The header's reply told the size and version.
+			page_size = reply->ext_size * 4;
+			if (page_size > SAS_BUF_SIZE)
+				return FALSE;
+			req->ext_size		= reply->ext_size;
+			req->page_version	= reply->page_version;
+			req->sge.flags_size	= SAS_SGE_FLAGS | page_size;
+			req->sge.addr		= sas_ctrl->buf;
+			MemSet(sas_ctrl->buf, 0, SAS_BUF_SIZE);
+		}
+		if (SASCtrlRequest(SAS_DESC_DEFAULT) != SAS_REPLY_FRAME || reply->ioc_status & SAS_IOC_STATUS_MASK)
+			return FALSE;
+	}
+	MemCopy(buf, sas_ctrl->buf, size);
+
+	return TRUE;
+}
+
+Bool SASIsMissing(I64 handle)
+{//Was this disk taken away? The firmware keeps it in its list until we have said goodbye.
+	CSASDevicePage	 page;
+	CSASUnitPage	*unit = sas_ctrl->buf;
+	CSASPhy			*phy;
+
+	if (!SASConfigPageRead(SAS_PAGE_DEVICE, 0, SAS_PAGE_ADDR_HANDLE | handle, &page, sizeof(CSASDevicePage)))
+		return !(sas_ctrl->flags & SASF_RESET_NEEDED);
+	if (page.access_status == SAS_DEV_WAITS)
+		return TRUE;
+	if (SASConfigPageRead(SAS_PAGE_UNIT, 0, 0, NULL, 0) && page.phy < unit->phys_num)
+	{
+		phy = &unit->phys[page.phy];
+		if (phy->ctrl_handle == page.parent && phy->dev_handle != handle)
+			return TRUE; //It was connected directly to the controller.
+	}
+
+	return FALSE;
+}
+
+Bool SASTargetReset(I64 handle)
+{//Reset a disk. This also ends the command that it did not answer. If not, only a reset of the controller helps.
+	CSASTaskReq *req = SASFrame(SAS_CTRL_TAG);
+
+	req->dev_handle	= handle;
+	req->function	= SAS_FUN_TASK;
+	req->type		= SAS_TASK_TARGET_RESET;
+	if (SASCtrlRequest(SAS_DESC_PRIORITY) == SAS_REPLY_NONE)
+		return FALSE;
+	if (SASReplyWait(SAS_REQ_TAG, 5) == SAS_REPLY_NONE)
+	{
+		sas_ctrl->flags |= SASF_RESET_NEEDED;
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+U0 SASDisksUnsure()
+{//Any disk could be another one now, see $LK,"SASSameDiskCheck",A="MN:SASSameDiskCheck"$().
+	I64 i;
+
+	for (i = 0; i < sas_ctrl->disks_num; i++)
+		sas_ctrl->disks[i].is_unsure = TRUE;
+}
+
+U0 SASGoodbye(I64 handle)
+{//The disk was taken away. Before we confirm that, the firmware does not answer commands for this disk or another one in its place.
+	CSASUnitCtrlReq *req;
+
+	if (SASTargetReset(handle))
+	{
+		req = SASFrame(SAS_CTRL_TAG);
+		req->operation	= SAS_UNIT_REMOVE_DEVICE;
+		req->function	= SAS_FUN_UNIT_CTRL;
+		req->dev_handle	= handle;
+		SASCtrlRequest(SAS_DESC_DEFAULT);
+		sas_ctrl->goodbyes_num++;
+		SASDisksUnsure;
+	}
+}
+
+I64 SASCmdOnce(CSASDisk *disk, U8 *cdb, I64 cdb_size, U8 *buf, I64 size, Bool write, F64 seconds)
+{//One try of a SCSI command. Returns 0, or a SAS_ERR_ number, or the disk's sense data as 0xKKAAQQ.
+	CSASIOReq	*req   = SASFrame(SAS_REQ_TAG);
+	CSASIOReply	*reply = SASReply(SAS_REQ_TAG);
+	U8			*sense = sas_ctrl->sense;
+	I64			 status;
+	F64			 start = tS;
+
+	if (!disk->handle)
+		return SAS_ERR_GONE;
+
+	MemSet(sense, 0, SAS_SENSE_SIZE);
+	req->dev_handle	= disk->handle;
+	req->function	= SAS_FUN_SCSI_IO;
+	req->sense_addr	= sense;
+	req->sense_size	= SAS_SENSE_SIZE;
+	req->sgl_offset	= offset(CSASIOReq.sge) / 4;
+	req->data_size	= size;
+	req->cdb_size	= cdb_size;
+	MemCopy(req->cdb, cdb, cdb_size);
+	req->sge.flags_size	= SAS_SGE_FLAGS | size;
+	req->sge.addr		= buf;
+	if (size)
+	{
+		if (write)
+		{
+			req->control = SAS_IO_WRITE;
+			req->sge.flags_size |= SAS_SGEF_TO_CTRL;
+		}
+		else
+			req->control = SAS_IO_READ;
+	}
+
+	SASPost(SAS_DESC_SCSI_IO, disk->handle, SAS_REQ_TAG);
+	while (SASReplyWait(SAS_REQ_TAG, SAS_LOOK_SECONDS) == SAS_REPLY_NONE)
+	{
+		if (SASIsMissing(disk->handle))
+		{
+			SASGoodbye(disk->handle);
+			disk->handle	= 0;
+			disk->lost_time	= tS;
+			return SAS_ERR_GONE;
+		}
+		if (tS > start + seconds)
+			SASTargetReset(disk->handle);
+		if (tS > start + seconds || sas_ctrl->flags & SASF_RESET_NEEDED)
+			return SAS_ERR_TIMEOUT;
+	}
+	if (sas_ctrl->results[SAS_REQ_TAG] == SAS_REPLY_GOOD)
+		return 0;
+
+	status = reply->ioc_status & SAS_IOC_STATUS_MASK;
+	if (status == SAS_IOC_INVALID_HANDLE || status == SAS_IOC_NOT_THERE)
+		return SAS_ERR_GONE;
+	if (reply->scsi_status == SCSI_CHECK_CONDITION && reply->scsi_state & SAS_SCSI_STATEF_SENSE_VALID)
+	{
+		if (sense[0] & 0x7F >= 0x72) //The newer layout
+			status = (sense[1] & 0xF) << 16 | sense[2] << 8 | sense[3];
+		else
+			status = (sense[2] & 0xF) << 16 | sense[12] << 8 | sense[13];
+		if (status >> 16 == SCSI_KEY_RECOVERED)
+			return 0;
+		return status;
+	}
+	if (reply->scsi_status == SCSI_BUSY || reply->scsi_status == SCSI_TASK_SET_FULL)
+		return SAS_ERR_BUSY;
+	if (reply->scsi_status || status && status != SAS_IOC_RECOVERED && status != SAS_IOC_UNDERRUN)
+		return SAS_ERR_FAILED;
+	if (status == SAS_IOC_UNDERRUN && cdb[0] != SCSI_INQUIRY)
+		return SAS_ERR_FAILED; //Less data than asked for
+
+	return 0;
+}
+
+I64 SASHandlesFind()
+{//Ask the controller for its disks. A disk that we know already keeps its place in the list. Returns how many there are.
+//A disk that was connected in the place of a missing one appears a moment after our goodbye.
+	CSASCtrl		*sas = sas_ctrl;
+	CSASDevicePage	 page;
+	CSASDisk		*disk;
+	I64				 i, handle = 0xFFFF, res = 0;
+
+	for (i = 0; i < sas->disks_num; i++)
+		sas->disks[i].handle = 0;
+
+	while (SASConfigPageRead(SAS_PAGE_DEVICE, 0, handle, &page, sizeof(CSASDevicePage)))
+	{//Each time we get the one after the handle.
+		if (page.dev_handle <= handle && handle != 0xFFFF)
+			break;
+		handle = page.dev_handle;
+		if (page.dev_info & SAS_DEV_TYPE_MASK == SAS_DEV_TYPE_END && page.dev_info & (SAS_DEVF_SAS_DISK | SAS_DEVF_SATA_DISK))
+		{
+			if (SASIsMissing(handle))
+			{
+				SASGoodbye(handle);
+				goto next_device;
+			}
+			for (i = 0; i < sas->disks_num; i++)
+				if (sas->disks[i].sas_addr == page.sas_addr)
+					break;
+			if (i < SAS_DISKS_MAX)
+			{
+				disk = &sas->disks[i];
+				if (i == sas->disks_num)
+				{
+					sas->disks_num++;
+					disk->sas_addr = page.sas_addr;
+				}
+				res++;
+				if (disk->lost_time)
+					disk->is_unsure = TRUE;
+				disk->handle  = handle;
+				disk->lost_time = 0;
+				disk->slot	  = page.slot;
+				disk->is_sata = ToBool(page.dev_info & SAS_DEVF_SATA_DISK);
+			}
+		}
+next_device:
+	}
+
+	for (i = 0; i < sas->disks_num; i++)
+		if (!sas->disks[i].handle && !sas->disks[i].lost_time)
+			sas->disks[i].lost_time = tS;
+
+	return res;
+}
+
+Bool SASStart()
+{//Start the controller, give it our queues, and let it look for disks.
+	CSASCtrl		*sas = sas_ctrl;
+	CSASFactsReply	*facts;
+	CSASInitReq		 init;
+	F64				 start;
+	U32				 msg[3];
+	U16				 reply[32];
+	I64				 i;
+	U8				*req;
+
+	sas->flags &= ~SASF_RUNNING;
+	if (!SASReady)
+	{
+		"SAS: The controller does not get ready. Doorbell: %08X\n", SASRegRead(SASR_DOORBELL);
+		return FALSE;
+	}
+
+	MemSet(msg, 0, sizeof(msg));
+	msg[0] = SAS_FUN_IOC_FACTS << 24;
+	facts  = reply;
+	if (!SASHandshake(msg, sizeof(msg), reply, sizeof(reply)) || facts->ioc_status & SAS_IOC_STATUS_MASK)
+	{
+		"SAS: The controller does not describe itself.\n";
+		return FALSE;
+	}
+	sas->firmware = facts->firmware;
+	if (facts->msg_version >> 8 != 2 || !(SAS_REQ_SIZE <= facts->req_frame_size * 4 <= SAS_REQ_FRAMES_SIZE / SAS_TAGS_NUM) ||
+		facts->reply_frame_size * 4 > SAS_REPLY_SIZE || facts->post_queue_max < SAS_POST_QUEUE_DEPTH)
+	{
+		"SAS: Unknown kind of controller: version %04X, frames %d and %d, queue %d.\n",
+				facts->msg_version, facts->req_frame_size, facts->reply_frame_size, facts->post_queue_max;
+		return FALSE;
+	}
+
+	sas->req_size = facts->req_frame_size * 4; //"facts" is overwritten below. The frame of tag 0 can't be used.
+	for (i = 0; i < SAS_TAGS_NUM; i++)
+		sas->results[i] = SAS_REPLY_GOOD; //Nothing to wait for
+	MemSet(sas->post_queue, 0xFF, SAS_POST_QUEUE_DEPTH * sizeof(U64));
+	MemSet(sas->free_queue, 0, SAS_FREE_QUEUE_DEPTH * sizeof(U32));
+	for (i = 0; i < SAS_FREE_QUEUE_DEPTH - 1; i++)
+		sas->free_queue[i] = sas->reply_frames + i * SAS_REPLY_SIZE;
+	sas->free_idx = SAS_FREE_QUEUE_DEPTH - 1;
+	sas->post_idx = 0;
+
+	MemSet(&init, 0, sizeof(CSASInitReq));
+	init.who				= SAS_WHO_DRIVER;
+	init.function			= SAS_FUN_IOC_INIT;
+	init.msg_version		= 0x0200;
+	init.header_version		= 0x1200;
+	init.req_frame_size		= facts->req_frame_size;
+	init.post_queue_depth	= SAS_POST_QUEUE_DEPTH;
+	init.free_queue_depth	= SAS_FREE_QUEUE_DEPTH;
+	init.req_frames			= sas->req_frames;
+	init.post_queue			= sas->post_queue;
+	init.free_queue			= sas->free_queue;
+	init.time				= tS * 1000;
+	if (!SASHandshake(&init, sizeof(CSASInitReq), reply, sizeof(reply)) || facts->ioc_status & SAS_IOC_STATUS_MASK ||
+		!SASRegWait(SASR_DOORBELL, SAS_STATE_MASK, SAS_STATE_OPERATIONAL, 30))
+	{
+		"SAS: The controller does not accept our queues. Status: %04X, doorbell: %08X\n",
+				facts->ioc_status, SASRegRead(SASR_DOORBELL);
+		return FALSE;
+	}
+	SASRegWrite(SASR_REPLY_FREE_IDX, sas->free_idx);
+	SASRegWrite(SASR_REPLY_POST_IDX, 0);
+	sas->flags &= ~SASF_RESET_NEEDED;
+
+	//The answer to this comes when it has looked everywhere. A disk with a bad connection can delay that for ever,
+	//so after a while we go on with the disks that are there. The answer can then come at any time.
+	req = SASFrame(SAS_START_TAG);
+	req[3] = SAS_FUN_PORT_ENABLE;
+	start = tS;
+	SASPost(SAS_DESC_DEFAULT, 0, SAS_START_TAG);
+	while (SASReplyWait(SAS_START_TAG, 5) == SAS_REPLY_NONE)
+	{
+		if (SASRegRead(SASR_DOORBELL) & SAS_STATE_MASK != SAS_STATE_OPERATIONAL || sas->flags & SASF_RESET_NEEDED || tS > start + 300)
+		{
+			sas->flags |= SASF_RESET_NEEDED;
+			"SAS: The controller does not finish looking for disks.\n";
+			return FALSE;
+		}
+		if (tS > start + SAS_START_SECONDS && SASHandlesFind)
+			break;
+	}
+	sas->flags |= SASF_RUNNING;
+	SASDisksUnsure;
+
+	return TRUE;
+}
+
+Bool SASLock()
+{//One command at a time.
+	CSASCtrl *sas = sas_ctrl;
+
+	if (Bt(&sas->flags, SASf_LOCKED) && sas->owning_task == Fs)
+		return FALSE;
+	while (LBts(&sas->flags, SASf_LOCKED))
+	{
+		if (sas->owning_task && !TaskValidate(sas->owning_task))
+		{//Killed while its command was running
+			sas->owning_task = NULL;
+			sas->flags |= SASF_RESET_NEEDED;
+			LBtr(&sas->flags, SASf_LOCKED);
+		}
+		else
+			Yield;
+	}
+	sas->owning_task = Fs;
+
+	return TRUE;
+}
+
+U0 SASUnlock()
+{
+	sas_ctrl->owning_task = NULL;
+	LBtr(&sas_ctrl->flags, SASf_LOCKED);
+}
+
+U0 SASTextCopy(U8 *dst, U8 *src, I64 size)
+{//Copy text from a disk without the spaces around it.
+	I64 i;
+
+	while (size && *src == CH_SPACE)
+	{
+		src++;
+		size--;
+	}
+	for (i = 0; i < size; i++)
+	{
+		dst[i] = src[i];
+		if (!(CH_SPACE < dst[i] < 0x7F))
+			dst[i] = CH_SPACE;
+	}
+	while (i && dst[i - 1] == CH_SPACE)
+		i--;
+	dst[i] = 0;
+}
+
+I64 SASSerialGet(CSASDisk *disk, U8 *serial)
+{//Get the serial number of a disk, empty if it has none. Returns 0 or the error.
+	U8	cdb[16], *buf = sas_ctrl->buf;
+	I64	res;
+
+	*serial = 0;
+	MemSet(buf, 0, SAS_BUF_SIZE);
+	MemSet(cdb, 0, 16);
+	cdb[0] = SCSI_INQUIRY;
+	cdb[1] = 1; //"Vital product data"
+	cdb[2] = 0x80;
+	cdb[4] = 96;
+	res = SASCmdOnce(disk, cdb, 6, buf, 96, FALSE, 30);
+	if (!res)
+		SASTextCopy(serial, buf + 4, MinI64(buf[3], SAS_SERIAL_SIZE - 1));
+	else if (res >> 16 == SCSI_KEY_ILLEGAL)
+		res = 0;
+
+	return res;
+}
+
+I64 SASSameDiskCheck(CSASDisk *disk)
+{//After a disk was away or reset: Is it still the same one? Returns 0 or the error.
+//SATA disks have no address, they get one from the place where they are connected. So another disk there has the same.
+	U8	serial[SAS_SERIAL_SIZE];
+	I64	res;
+
+	if (*disk->serial)
+	{
+		if (res = SASSerialGet(disk, serial))
+			return res;
+		if (StrCompare(serial, disk->serial))
+		{//Never write to the wrong disk. This one is gone, the other gets its own place in the list.
+			disk->sas_addr	= 0;
+			disk->handle	= 0;
+			disk->lost_time	= -SAS_LOST_SECONDS;
+			SASHandlesFind;
+			return SAS_ERR_GONE;
+		}
+	}
+	disk->is_unsure = FALSE;
+
+	return 0;
+}
+
+I64 SASCmd(CSASDisk *disk, U8 *cdb, I64 cdb_size, U8 *buf, I64 size, Bool write, F64 seconds=30)
+{//SCSI command to a disk, again if there is a reason to. Returns 0 or the error, see $LK,"SASCmdOnce",A="MN:SASCmdOnce"$().
+	CSASCtrl	*sas = sas_ctrl;
+	F64			 start = tS;
+	I64			 res = SAS_ERR_FAILED, tries = 0, resets = 0;
+	U8			 start_cdb[6];
+	Bool		 unlock = SASLock, again = TRUE, started = FALSE, break_unlock = BreakLock;
+
+	while (again)
+	{
+		again = FALSE;
+		if (sas->flags & SASF_RESET_NEEDED || !(sas->flags & SASF_RUNNING))
+		{
+			if (!SASStart)
+			{
+				res = SAS_ERR_TIMEOUT;
+				break;
+			}
+			SASHandlesFind;
+		}
+		res = 0;
+		if (disk->is_unsure)
+			res = SASSameDiskCheck(disk);
+		if (!res && !(res = SASCmdOnce(disk, cdb, cdb_size, buf, size, write, seconds)))
+			break;
+		if (res == SAS_ERR_TIMEOUT)
+		{
+			SysErr("SAS: No answer from %s, it will be reset.\n", disk->model);
+			again = ++resets < 2;
+		}
+		else if (res == SAS_ERR_BUSY || res >> 8 == SCSI_BECOMING_READY)
+		{
+			if (res == SCSI_START_NEEDED && !started)
+			{//Spin it up.
+				started = TRUE;
+				MemSet(start_cdb, 0, 6);
+				start_cdb[0] = SCSI_START_STOP;
+				start_cdb[4] = 1;
+				SASCmdOnce(disk, start_cdb, 6, NULL, 0, FALSE, 60);
+			}
+			else
+				Sleep(200);
+			again = tS < start + 90;
+		}
+		else if (res == SAS_ERR_GONE)
+		{//The connection can be lost for a moment, and right after a reset the controller may not have made it yet.
+			if (again = tS < start + SAS_LOST_SECONDS && (disk->handle || tS < disk->lost_time + SAS_LOST_SECONDS))
+			{
+				Sleep(200);
+				SASHandlesFind;
+				disk->is_unsure = TRUE;
+			}
+			else
+				disk->handle = 0; //The next command does not wait again.
+		}
+		else if (res >> 16 == SCSI_KEY_ATTENTION)
+		{//The disk tells about its own reset, before it does anything else. Or it is another disk now.
+			again = ++tries < 8;
+			SASHandlesFind;
+			disk->is_unsure = TRUE;
+		}
+		else if (res == SAS_ERR_FAILED || res >> 16 == SCSI_KEY_ABORTED)
+		{//Probably a bad connection. Give it some time.
+			again = ++tries < 8;
+			Sleep(tries * 50);
+		}
+	}
+	if (break_unlock)
+		BreakUnlock;
+	if (unlock)
+		SASUnlock;
+
+	return res;
+}
+
+I64 SASDiskRW(CSASDisk *disk, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write up to SAS_MAX_BLKS blocks. Returns 0 or the error.
+	U8 cdb[16];
+
+	MemSet(cdb, 0, 16);
+	if (blk + count <= U32_MAX)
+	{//Every disk knows these.
+		cdb[0] = SCSI_READ_10;
+		if (write)
+			cdb[0] = SCSI_WRITE_10;
+		*(cdb + 2)(U32 *) = EndianU32(blk);
+		*(cdb + 7)(U16 *) = EndianU16(count);
+		return SASCmd(disk, cdb, 10, buf, count << BLK_SIZE_BITS, write);
+	}
+	cdb[0] = SCSI_READ_16;
+	if (write)
+		cdb[0] = SCSI_WRITE_16;
+	*(cdb + 2)(U64 *)  = EndianU64(blk);
+	*(cdb + 10)(U32 *) = EndianU32(count);
+
+	return SASCmd(disk, cdb, 16, buf, count << BLK_SIZE_BITS, write);
+}
+
+U0 SASDiskIdentify(CSASDisk *disk)
+{//Get name and size of a disk.
+	U8	cdb[16], *buf = CAlloc(SAS_BUF_SIZE, sys_task->code_heap);
+	I64	i;
+
+	disk->blks = 0;
+	*disk->serial = 0;
+	disk->is_known = TRUE;
+	MemSet(cdb, 0, 16);
+	cdb[0] = SCSI_INQUIRY;
+	cdb[4] = 96;
+	if (!(disk->err = SASCmd(disk, cdb, 6, buf, 96, FALSE)))
+	{
+		disk->scsi_type = buf[0] & 0x1F;
+		SASTextCopy(disk->vendor, buf + 8, 8);
+		SASTextCopy(disk->model, buf + 16, 16);
+		if (!disk->scsi_type)
+		{
+			for (i = 0; i < 5 && SASSerialGet(disk, disk->serial); i++)
+				Sleep(200);
+			MemSet(cdb, 0, 16); //Is it ready? This also waits until it has spun up.
+			if (!(disk->err = SASCmd(disk, cdb, 6, NULL, 0, FALSE)))
+			{
+				cdb[0] = SCSI_SERVICE_IN_16;
+				cdb[1] = SCSI_READ_CAPACITY_16;
+				cdb[13] = 32;
+				if (!(disk->err = SASCmd(disk, cdb, 16, buf, 32, FALSE)))
+				{
+					disk->blks	   = EndianU64(*buf(U64 *)) + 1;
+					disk->blk_size = EndianU32(*(buf + 8)(U32 *));
+				}
+				else
+				{//Small old disks don't know that one.
+					MemSet(cdb, 0, 16);
+					cdb[0] = SCSI_READ_CAPACITY_10;
+					if (!(disk->err = SASCmd(disk, cdb, 10, buf, 8, FALSE)))
+					{
+						disk->blks	   = EndianU32(*buf(U32 *)) + 1;
+						disk->blk_size = EndianU32(*(buf + 4)(U32 *));
+					}
+				}
+			}
+		}
+	}
+	Free(buf);
+}
+
+Bool SASDiskIsUsable(CSASDisk *disk)
+{//ZealOS needs blocks of 512 bytes. Disks from storage systems often have 520.
+	return disk->handle && !disk->scsi_type && !disk->err && disk->blks && disk->blk_size == BLK_SIZE;
+}
+
+U0 SASDiskRep(CSASDisk *disk)
+{
+	"%s %s", disk->vendor, disk->model;
+	if (*disk->serial)
+		", serial %s", disk->serial;
+	if (disk->blks)
+		", %d MiB", disk->blks * disk->blk_size / 1048576;
+	if (!disk->handle)
+		" (gone)";
+	else if (disk->scsi_type)
+		" (not a disk)";
+	else if (disk->err)
+		" (error %06X)", disk->err;
+	else if (disk->blk_size != BLK_SIZE)
+		" (blocks of %d bytes, not supported)", disk->blk_size;
+}
+
+U0 SASDisksUpdate()
+{//Look for disks that were connected or taken away since the last time.
+	CSASCtrl	*sas = sas_ctrl;
+	CSASDisk	*disk;
+	U8			 cdb[16];
+	I64			 i, goodbyes = sas->goodbyes_num;
+	Bool		 unlock = SASLock;
+
+	if (sas->flags & SASF_RUNNING && (!(sas->flags & SASF_RESET_NEEDED) || SASStart))
+	{
+		SASHandlesFind;
+		if (sas->goodbyes_num != goodbyes)
+		{//Another disk can be there now.
+			Sleep(2000);
+			SASHandlesFind;
+		}
+		MemSet(cdb, 0, 16); //Is it ready?
+		for (i = 0; i < sas->disks_num; i++) //A disk that was replaced adds one at the end.
+		{
+			disk = &sas->disks[i];
+			if (disk->handle)
+			{
+				if (!disk->is_known)
+					SASDiskIdentify(disk);
+				else if (!disk->err)
+					SASCmd(disk, cdb, 6, NULL, 0, FALSE);
+				else if (disk->err != SAS_ERR_TIMEOUT)
+				{//It had a problem. Try again if that is over, but don't wait for it. The first answer can be that it was reset.
+					SASCmdOnce(disk, cdb, 6, NULL, 0, FALSE, 30);
+					if (!SASCmdOnce(disk, cdb, 6, NULL, 0, FALSE, 30))
+						SASDiskIdentify(disk);
+				}
+			}
+		}
+	}
+	if (unlock)
+		SASUnlock;
+}
+
+U8 *SASRegsMap(I64 addr)
+{//Where we can access the registers. UEFI often puts them above 4 GiB, where nothing is mapped.
+	I64	 pages1Gig = 1, *pte;
+	U8	*res;
+
+	if (addr < 1 << 32)
+		return dev.uncached_alias + addr;
+	res  = Mem64DevAlloc(&pages1Gig);
+	pte  = MemPageTable(res);
+	*pte = 0x197 + addr & ~(mem_page_size - 1); //See $LK,"UncachedAliasAlloc",A="MN:UncachedAliasAlloc"$().
+	InvalidatePage(res);
+
+	return res + addr & (mem_page_size - 1);
+}
+
+I64 SASInit()
+{//Look for a controller and its disks. Returns the number of disks. Without a controller it is quick.
+	I64		 i, j, bdf = -1, id, bar;
+	Bool	 unlock;
+	U8		*mem;
+
+	if (sas_ctrl)
+		return sas_ctrl->disks_num;
+
+	for (i = 0; bdf == -1 && (j = PCIClassFind(PCIC_STORAGE << 16 | PCISC_SAS << 8, i)) != -1; i++)
+	{
+		id = PCIReadU32(j.u8[2], j.u8[1], j.u8[0], PCIR_VENDOR_ID);
+		if (id & 0xFFFF == PCIV_LSI)
+			switch (id >> 16)
+			{//SAS2004, SAS2008, SAS2108, SAS2116, SAS2208, SAS2308
+				case 0x64:
+				case 0x65:
+				case 0x6E:
+				case 0x70:
+				case 0x72:
+				case 0x74:
+				case 0x76:
+				case 0x77:
+				case 0x80...0x87:
+					bdf = j;
+			}
+	}
+	if (bdf == -1)
+		return 0;
+
+	"\nSAS: Controller found, PCI ID %04X\n", id >> 16;
+	bar = PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_BASE1);
+	if (bar & 6 == 4) //64-bit address
+		bar |= PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_BASE2) << 32;
+	if (bar & 1 || !(bar & ~0xF))
+	{
+		"SAS: The BIOS gave its registers no address.\n";
+		return 0;
+	}
+	//Memory access and bus mastering on.
+	PCIWriteU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND,
+				PCIReadU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND) | 6);
+
+	//The controller gets 32-bit addresses of these. The code heap is there.
+	mem = CAllocAligned(sizeof(CSASCtrl), 16, sys_task->code_heap);
+	sas_ctrl				= mem;
+	sas_ctrl->regs			= SASRegsMap(bar & ~0xF);
+	sas_ctrl->pci_id		= id;
+	sas_ctrl->req_frames	= CAllocAligned(SAS_REQ_FRAMES_SIZE, 16, sys_task->code_heap);
+	sas_ctrl->reply_frames	= CAllocAligned(SAS_FREE_QUEUE_DEPTH * SAS_REPLY_SIZE, 16, sys_task->code_heap);
+	sas_ctrl->free_queue	= CAllocAligned(SAS_FREE_QUEUE_DEPTH * sizeof(U32), 16, sys_task->code_heap);
+	sas_ctrl->post_queue	= CAllocAligned(SAS_POST_QUEUE_DEPTH * sizeof(U64), 16, sys_task->code_heap);
+	sas_ctrl->sense			= CAllocAligned(SAS_SENSE_SIZE, 16, sys_task->code_heap);
+	sas_ctrl->buf			= CAllocAligned(SAS_BUF_SIZE, 16, sys_task->code_heap);
+	sas_ctrl->disks			= CAlloc(SAS_DISKS_MAX * sizeof(CSASDisk), sys_task);
+
+	unlock = SASLock;
+	if (SASStart)
+	{
+		"SAS: Firmware %d.%02d.%02d.%02d\n", sas_ctrl->firmware.u8[3], sas_ctrl->firmware.u8[2],
+				sas_ctrl->firmware.u8[1], sas_ctrl->firmware.u8[0];
+		SASDisksUpdate;
+		for (i = 0; i < sas_ctrl->disks_num; i++)
+		{
+			"SAS: Port %d: ", SAS_PORT_BASE + i;
+			SASDiskRep(&sas_ctrl->disks[i]);
+			'\n';
+		}
+	}
+	if (unlock)
+		SASUnlock;
+
+	return sas_ctrl->disks_num;
+}
+
+CSASDisk *SASPortDisk(I64 port_num)
+{//Disk of a port number, NULL if there is none that ZealOS can use.
+	CSASDisk *disk;
+
+	port_num -= SAS_PORT_BASE;
+	if (!(0 <= port_num < SASInit))
+		return NULL;
+	disk = &sas_ctrl->disks[port_num];
+	if (SASDiskIsUsable(disk))
+		return disk;
+
+	return NULL;
+}
+
+U0 SASIdTextSet(U16 *id_record, U8 *st, I64 words)
+{//Text in ATA records has its bytes swapped, and spaces at the end.
+	I64 i, len = StrLen(st);
+
+	for (i = 0; i < words * 2; i++)
+	{
+		if (i < len)
+			id_record(U8 *)[i ^ 1] = st[i];
+		else
+			id_record(U8 *)[i ^ 1] = CH_SPACE;
+	}
+}
+
+U0 SASPortInit(CBlkDev *bd, I64 port_num)
+{//Make bd the disk of this port. Counterpart of $LK,"AHCIPortInit",A="MN:AHCIPortInit"$().
+	CSASDisk	*disk = SASPortDisk(port_num);
+	U8			 buf[STR_LEN];
+
+	if (!disk)
+	{
+		SysErr("SAS: No usable disk at port %d.\n", port_num);
+		throw('SAS');
+	}
+	bd->sas_disk = disk;
+	bd->port_num = port_num;
+	bd->max_blk	 = disk->blks - 1;
+
+	//Name and serial number go where those of ATA disks are, for $LK,"DriveRep",A="MN:DriveRep"$() and others.
+	Free(bd->dev_id_record);
+	bd->dev_id_record = CAlloc(512, sys_task);
+	if (disk->is_sata)
+		StrCopy(buf, disk->model); //The vendor is just "ATA".
+	else
+		StrPrint(buf, "%s %s", disk->vendor, disk->model);
+	SASIdTextSet(bd->dev_id_record + 27, buf, 20);
+	SASIdTextSet(bd->dev_id_record + 10, disk->serial, 10);
+}
+
+I64 SASBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. Returns the number of bytes. Throws 'SAS' if it fails.
+	I64 n, err, res = 0;
+
+	while (count > 0)
+	{
+		n = MinI64(count, SAS_MAX_BLKS);
+		if (err = SASDiskRW(bd->sas_disk, buf, blk, n, write))
+		{
+			SysErr("SAS: Port %d: Error %06X at block %d\n", bd->port_num, err, blk);
+			throw('SAS');
+		}
+		blk	  += n;
+		count -= n;
+		buf	  += n << BLK_SIZE_BITS;
+		res	  += n << BLK_SIZE_BITS;
+	}
+	if (!write)
+		blkdev.read_count += res >> BLK_SIZE_BITS;
+
+	return res;
+}
+
+U0 SASFlush(CBlkDev *bd)
+{//Make the disk write its cache to the medium. Throws 'SAS' if it fails.
+	U8	cdb[16];
+	I64	err;
+
+	MemSet(cdb, 0, 16);
+	cdb[0] = SCSI_FLUSH_CACHE;
+	err = SASCmd(bd->sas_disk, cdb, 10, NULL, 0, FALSE, 60);
+	if (err && err >> 16 != SCSI_KEY_ILLEGAL) //A disk without a cache may not know the command.
+	{
+		SysErr("SAS: Port %d: Error %06X while flushing\n", bd->port_num, err);
+		throw('SAS');
+	}
+}
+
+U0 SASRep()
+{//List the disks at the SAS controller. $LK,"SATARep",A="MN:SATARep"$() calls it by name.
+	I64 i, port;
+
+	SASInit;
+	if (sas_ctrl)
+	{//Even without disks until now
+		SASDisksUpdate;
+		"SAS Controller:\n";
+		for (i = 0; i < sas_ctrl->disks_num; i++)
+		{
+			port = SAS_PORT_BASE + i;
+			if (!IsRaw)
+				"$$PURPLE$$ $$BT,\"%d\",LM=\"%d\n\"$$$$FG$$", port, port;
+			else
+				"[%d]", port;
+			'\t';
+			SASDiskRep(&sas_ctrl->disks[i]);
+			"\n\n";
+		}
+	}
+}

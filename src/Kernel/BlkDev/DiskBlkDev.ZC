@@ -241,6 +241,8 @@ U0 BlkDevRep()
 				"\tAHCI Port number:\t%d\n", b[i].port_num;
 				"\tAHCI Port address:\t0x%X\n", b[i].ahci_port;
 			}
+			if (b[i].sas_disk)
+				"\tSAS Port number:\t%d\n", b[i].port_num;
 			if (b[i].RAM_disk)
 				"\tRAM disk address:\t0x%X\n", b[i].RAM_disk;
 			if (b[i].file_disk_name)
