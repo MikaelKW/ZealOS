@@ -69,6 +69,8 @@ public U0 BootHDIns(U8 drv_let=0)
 						br.code[i] = 0;
 
 					BlkWrite(drive, &br, drive->drv_offset, 1);
+					if (drive->fs_type == FSt_FAT32 && 0 < br.backup_boot_sect < br.reserved_sects)
+						BlkWrite(drive, &br, drive->drv_offset + br.backup_boot_sect, 1);
 				}
 				break;
 

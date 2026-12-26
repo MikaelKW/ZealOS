@@ -52,6 +52,20 @@ U0 FAT32Init(CDrive *drive)
 			DriveUnlock(drive);
 }
 
+U0 FAT32FreeCountAdd(CDrive *drive, I64 count)
+{//Change the free clus count in the file system info sect and write it. The value -1 means it's not known.
+	CFAT32FileInfoSect	*fis = drive->fis;
+	I64					 free_count = fis->free_clus + count;
+
+	if (fis->signature1 != 'RRaA' || fis->signature2 != 'rrAa')
+		return;
+	if (fis->free_clus == 0xFFFFFFFF ||
+		!(0 <= free_count <= (drive->size + drive->drv_offset - drive->data_area) / drive->spc - 2))
+		free_count = 0xFFFFFFFF;
+	fis->free_clus = free_count;
+	BlkWrite(drive, fis, drive->file_system_info_sect, 1);
+}
+
 U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 {
 	CFAT32Boot			*br    = CAlloc(BLK_SIZE);
@@ -93,6 +107,7 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		br->sects_per_fat			= l;
 		br->root_clus				= 2;
 		br->file_system_info_sect	= 1;
+		br->backup_boot_sect		= 6;
 		br->log_drive_num			= 0x80;
 		br->ext_signature			= 0x29;
 		br->serial_num				= RandU32;
@@ -120,6 +135,10 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		ClusAlloc(drive, 0, 1, FALSE); //Alloc #1
 		br->root_clus = ClusAlloc(drive, 0, 1, FALSE);
 		BlkWrite(drive, br, drive->drv_offset, 1);
+		BlkWrite(drive, br, drive->drv_offset + br->backup_boot_sect, 1);
+		BlkWrite(drive, fis, drive->drv_offset + br->backup_boot_sect + br->file_system_info_sect, 1);
+		drive->fis->free_clus = (drive->size + drive->drv_offset - drive->data_area) / drive->spc - 2; //Clus #0 and #1 don't exist
+		FAT32FreeCountAdd(drive, -1); //Root dir
 		FAT32Init(drive);
 		DriveUnlock(drive);
 	}
@@ -452,7 +471,7 @@ Bool FAT32Cd(U8 *name, I64 cur_dir_clus)
 
 U0 FAT32FreeClus(CDrive *drive, I64 c)
 {
-	I64  next, saved_c = c;
+	I64  next, saved_c = c, count = 0;
 	Bool unlock, unlock_break;
 
 	DriveCheck(drive);
@@ -469,7 +488,8 @@ U0 FAT32FreeClus(CDrive *drive, I64 c)
 			do
 			{
 				DriveFATBlkSet(drive, c, 0);
-				next = drive->cur_fat_blk[c & (BLK_SIZE / 4 - 1)];
+				if (next = drive->cur_fat_blk[c & (BLK_SIZE / 4 - 1)])
+					count++;
 				drive->cur_fat_blk[c & (BLK_SIZE / 4 - 1)] = 0;
 				LBts(&drive->fat_blk_dirty, 0);
 				c = next;
@@ -477,6 +497,8 @@ U0 FAT32FreeClus(CDrive *drive, I64 c)
 			while (0 < c < 0x0FFFFFF8);
 
 			DriveFATBlkClean(drive, 0);
+			LBtr(&drive->fat_blk_dirty, 0);
+			drive->cur_fat_blk_num = -1; //Read the second FAT anew. The first one's blk in memory has lost the chain.
 
 			c = saved_c;
 			do
@@ -490,6 +512,7 @@ U0 FAT32FreeClus(CDrive *drive, I64 c)
 			while (0 < c < 0x0FFFFFF8);
 
 			DriveFATBlkClean(drive, 1);
+			FAT32FreeCountAdd(drive, count);
 			if (unlock)
 				DriveUnlock(drive);
 			if (unlock_break)
@@ -507,7 +530,7 @@ U0 FAT32FreeClus(CDrive *drive, I64 c)
 I64 FAT32AllocClus(CDrive *drive, I64 c, I64 count)
 {
 	Bool wrap_around = FALSE, unlock, unlock_break;
-	I64  first = INVALID_CLUS, j, l;
+	I64  first = INVALID_CLUS, j, l, saved_count = count;
 
 	if (count <= 0)
 		return 0x0FFFFFFF;
@@ -528,7 +551,11 @@ I64 FAT32AllocClus(CDrive *drive, I64 c, I64 count)
 				if (j >= l)
 				{
 					if (wrap_around)
+					{//Disk full. Some clus were already alloced.
+						drive->fis->free_clus = -1;
+						FAT32FreeCountAdd(drive, 0);
 						throw('Drive');
+					}
 					j = 1;
 					wrap_around = TRUE;
 				}
@@ -556,8 +583,7 @@ I64 FAT32AllocClus(CDrive *drive, I64 c, I64 count)
 		DriveFATBlkClean(drive);
 
 		drive->fis->most_recently_alloced = j;
-		drive->fis->free_clus = -1;
-		BlkWrite(drive, drive->fis, drive->file_system_info_sect, 1);
+		FAT32FreeCountAdd(drive, -saved_count);
 	}
 	catch
 	{
@@ -626,6 +652,7 @@ I64 FAT32AllocContiguousClus(CDrive *drive, I64 count)
 					LBts(&drive->fat_blk_dirty, 0);
 				}
 				DriveFATBlkClean(drive, 1);
+				FAT32FreeCountAdd(drive, -count);
 				break;
 			}
 		}
@@ -1072,7 +1099,10 @@ Bool FAT32MkDir(CDrive *drive, U8 *cur_dir, U8 *name, I64 entry_count)
 		*d_native.name		= '.';
 		d_native.name[1]	= '.';
 		d_native.name[2]	= 0;
-		d_native.clus		= cur_dir_clus;
+		if (cur_dir_clus == drive->root_clus)
+			d_native.clus	= 0; //In FAT32, ".." is 0 when it's the root dir.
+		else
+			d_native.clus	= cur_dir_clus;
 		d_native.size		= 0;
 		d_native.datetime	= Now;
 		FAT32DirFill(dFAT, &d_native, NULL, drive->fat32_local_time_offset);
