@@ -189,8 +189,7 @@ U0 OSUpgrade()
 	while (TRUE)
 	{
 		port_st = StrGet;
-		if ((0 <= Str2I64(port_st) < AHCI_MAX_PORTS) &&
-			((&blkdev.ahci_hba->ports[Str2I64(port_st)])->signature == AHCI_PxSIG_ATA))
+		if (AHCIPortSignatureGet(Str2I64(port_st)) == AHCI_PxSIG_ATA) //Also for SAS disks
 		{
 			break;
 		}
@@ -433,8 +432,7 @@ U0 RegularInstallWiz()
 	while (TRUE)
 	{
 		port_st = StrGet;
-		if ((0 <= Str2I64(port_st) < AHCI_MAX_PORTS) &&
-			((&blkdev.ahci_hba->ports[Str2I64(port_st)])->signature == AHCI_PxSIG_ATA))
+		if (AHCIPortSignatureGet(Str2I64(port_st)) == AHCI_PxSIG_ATA) //Also for SAS disks
 		{
 			break;
 		}

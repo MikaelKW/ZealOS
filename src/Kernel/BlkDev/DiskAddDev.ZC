@@ -244,9 +244,11 @@ U0 BlkDevsInitAll()
 	"\nAHCIInit;\n";
 	AHCIInit;
 
+	if (!blkdev.ahci_hba && SASInit)
+		blkdev.ahci_hba = CAlloc(sizeof(CAHCIHba)); //Only SAS disks. This stands for a controller without ports.
 	if (!blkdev.ahci_hba)
 	{
-		"\nZealOS requires AHCI.\n\n"
+		"\nZealOS requires AHCI or a supported SAS controller with a disk.\n\n"
 		"If in IDE compatibility mode, switch to SATA mode.\n"
 		"If running in a VM, ensure disks are organized under a SATA controller.\n\n"
 		"Rebooting in 10 seconds...\n";

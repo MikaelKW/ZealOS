@@ -975,6 +975,38 @@ CSASDisk *SASPortDisk(I64 port_num)
 	return NULL;
 }
 
+I64 SASPortFind(U8 *serial, I64 port_num)
+{//Port of the disk with this serial number. A disk can get another port when others are added. If it is not there, port_num.
+	CSASCtrl	*sas;
+	CSASDisk	*disk = SASPortDisk(port_num);
+	I64			 i;
+
+	if (!disk || StrCompare(disk->serial, serial))
+		for (sas = sas_ctrls; sas; sas = sas->next)
+			for (i = 0; i < sas->disks_num; i++)
+				if (SASDiskIsUsable(&sas->disks[i]) && !StrCompare(sas->disks[i].serial, serial))
+					return sas->port_base + i;
+
+	return port_num;
+}
+
+U8 *SASPortCode(I64 port_num)
+{//ZealC code that makes bd the disk of this port, also after a restart. $LK,"Mount2",A="MN:Mount2"$() calls this by name.
+	CSASDisk	*disk = SASPortDisk(port_num);
+	U8			*ptr;
+
+	if (disk && *disk->serial)
+	{
+		ptr = disk->serial;
+		while (*ptr && *ptr != '"' && *ptr != '\\' && *ptr != '$$')
+			ptr++;
+		if (!*ptr)
+			return MStrPrint("SASPortInit(bd, SASPortFind(\"%s\", %d));", disk->serial, port_num);
+	}
+
+	return MStrPrint("SASPortInit(bd, %d);", port_num);
+}
+
 U0 SASIdTextSet(U16 *id_record, U8 *st, I64 words)
 {//Text in ATA records has its bytes swapped, and spaces at the end.
 	I64 i, len = StrLen(st);
