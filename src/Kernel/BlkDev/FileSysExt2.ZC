@@ -1,13 +1,15 @@
 //ext2 file system. See $LK,"::/Doc/Ext2.DD"$.
 //Revision 0 and 1, 1K-4K blocks, direct/indirect/double/triple indirect blocks,
-//linear and hash-indexed (read as linear) directories.
-//Writes replace whole files; a directory that gets modified loses its hash index (EXT2_INDEX_FL).
-//ext4 volumes are read-only, and ext3 ones that were not shut down cleanly.  Changes that are only in the journal
+//linear and hash-indexed directories. Names are looked up without the index, but it is kept up to date.
+//Writes replace whole files.
+//ext3 and ext4 volumes that were not shut down cleanly are read-only.  Changes that are only in the journal
 //are read from there.  Nothing is written to the journal.
+//On ext4, new files get an extent tree, and all metadata that is written gets its checksum.
 
 #define EXT2_SUPER_MAGIC			0xEF53
 #define EXT2_ROOT_INO				2
 #define EXT2_VALID_FS				1 //s_state: cleanly unmounted / not being written
+#define EXT2_ERROR_FS				2 //Linux found errors.
 #define EXT2_GOOD_OLD_REV			0
 #define EXT2_GOOD_OLD_FIRST_INO		11
 #define EXT2_GOOD_OLD_INODE_SIZE	128
@@ -21,6 +23,7 @@
 #define EXT2_FEATURE_COMPAT_EXT_ATTR		0x0008
 #define EXT2_FEATURE_COMPAT_RESIZE_INODE	0x0010
 #define EXT2_FEATURE_COMPAT_DIR_INDEX		0x0020
+#define EXT4_FEATURE_COMPAT_SPARSE_SUPER2	0x0200
 #define EXT2_FEATURE_INCOMPAT_FILETYPE		0x0002
 #define EXT4_FEATURE_INCOMPAT_RECOVER		0x0004 //Not cleanly unmounted: the journal has changes.
 #define EXT4_FEATURE_INCOMPAT_EXTENTS		0x0040
@@ -31,16 +34,28 @@
 #define EXT4_FEATURE_INCOMPAT_ENCRYPT		0x10000
 #define EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER	0x0001
 #define EXT2_FEATURE_RO_COMPAT_LARGE_FILE	0x0002
+#define EXT4_FEATURE_RO_COMPAT_HUGE_FILE	0x0008
 #define EXT4_FEATURE_RO_COMPAT_GDT_CSUM		0x0010
+#define EXT4_FEATURE_RO_COMPAT_DIR_NLINK	0x0020
+#define EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE	0x0040
 #define EXT4_FEATURE_RO_COMPAT_BIGALLOC		0x0200
 #define EXT4_FEATURE_RO_COMPAT_METADATA_CSUM 0x0400
 
 #define EXT2_INCOMPAT_SUPPORTED	(EXT2_FEATURE_INCOMPAT_FILETYPE)
-//These can be read, but not written:
+//ext4 features that can be read:
 #define EXT4_INCOMPAT_READABLE	(EXT4_FEATURE_INCOMPAT_RECOVER | EXT4_FEATURE_INCOMPAT_EXTENTS | \
 		EXT4_FEATURE_INCOMPAT_64BIT | EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED | \
 		EXT4_FEATURE_INCOMPAT_LARGEDIR | EXT4_FEATURE_INCOMPAT_ENCRYPT)
 #define EXT2_RO_COMPAT_SUPPORTED (EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT2_FEATURE_RO_COMPAT_LARGE_FILE)
+//and those that can also be written.  Any other makes the volume read-only.
+#define EXT4_INCOMPAT_WRITABLE	(EXT2_INCOMPAT_SUPPORTED | EXT4_FEATURE_INCOMPAT_EXTENTS | \
+		EXT4_FEATURE_INCOMPAT_64BIT | EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED | \
+		EXT4_FEATURE_INCOMPAT_LARGEDIR)
+#define EXT4_RO_COMPAT_WRITABLE	(EXT2_RO_COMPAT_SUPPORTED | EXT4_FEATURE_RO_COMPAT_HUGE_FILE | \
+		EXT4_FEATURE_RO_COMPAT_GDT_CSUM | EXT4_FEATURE_RO_COMPAT_DIR_NLINK | \
+		EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
+#define EXT4_CSUM_TYPE_CRC32C	1
+#define EXT2_FLAGS_UNSIGNED_HASH	2 //s_flags: name hashes were made on a machine where char is unsigned.
 
 #define EXT2_S_IFMT		0xF000
 #define EXT2_S_IFDIR	0x4000
@@ -55,15 +70,20 @@
 
 #define EXT4_ENCRYPT_FL		0x800
 #define EXT2_INDEX_FL		0x1000
+#define EXT4_HUGE_FILE_FL	0x40000 //i_blocks counts file system blocks.
 #define EXT4_EXTENTS_FL		0x80000 //i_block has an extent tree, not block numbers.
+#define EXT4_EOFBLOCKS_FL	0x400000
 
-#define EXT4_BG_BLOCK_UNINIT	2 //bg_flags: the block bitmap on disk is not valid.
+#define EXT4_BG_INODE_UNINIT	1 //bg_flags: the inode bitmap on disk is not valid, no inode is used.
+#define EXT4_BG_BLOCK_UNINIT	2 //The block bitmap on disk is not valid, only metadata is used.
 #define EXT4_EXTENT_MAGIC		0xF30A
 #define EXT4_EXTENT_MAX_DEPTH	5
 #define EXT4_EXTENT_MAX_LEN		0x8000 //A bigger ee_len means unwritten: reads as zeros.
 #define EXT2_MAP_LEVELS			EXT4_EXTENT_MAX_DEPTH
 
 #define EXT2_LINKS_MAX		16 //Symbolic links followed for one name.
+#define EXT2_DIR_LINKS_MAX	32000 //Links to a directory: 2, and one from each directory in it.
+#define EXT4_LINKS_MAX		65000
 #define EXT2_LINK_LEN_MAX	4095
 #define EXT2_DIRS_NUM		8
 
@@ -112,13 +132,25 @@ class CExt2SuperBlk //1024 bytes at byte 1024 of the partition.
 	U32 s_journal_inum,
 		s_journal_dev,
 		s_last_orphan;
-	U8	reserved1[18];
+	U32 s_hash_seed[4];
+	U8	s_def_hash_version,
+		s_jnl_backup_type;
 	U16 s_desc_size; //This and the _hi fields only with the 64bit feature.
 	U8	reserved2[80];
 	U32 s_blocks_count_hi,
 		s_r_blocks_count_hi,
 		s_free_blocks_count_hi;
-	U8	reserved3[676];
+	U16 s_min_extra_isize,
+		s_want_extra_isize;
+	U32 s_flags;
+	U8	reserved3[17],
+		s_checksum_type,
+		reserved4[214];
+	U32 s_backup_bgs[2]; //Groups with a backup if there is the sparse_super2 feature.
+	U8	reserved5[28];
+	U32 s_checksum_seed;
+	U8	reserved6[392];
+	U32 s_checksum;
 };
 
 class CExt2GroupDesc //32 bytes. With the 64bit feature CExt4GroupDesc.
@@ -129,8 +161,12 @@ class CExt2GroupDesc //32 bytes. With the 64bit feature CExt4GroupDesc.
 	U16 bg_free_blocks_count,
 		bg_free_inodes_count,
 		bg_used_dirs_count,
-		bg_flags; //ext4
-	U8	bg_reserved[12];
+		bg_flags; //This and the following only in ext4.
+	U32 bg_exclude_bitmap;
+	U16 bg_block_bitmap_csum,
+		bg_inode_bitmap_csum,
+		bg_itable_unused, //Inodes at the end of the table that were never used.
+		bg_checksum;
 };
 
 class CExt4GroupDesc:CExt2GroupDesc //s_desc_size bytes, at least 64.
@@ -138,7 +174,14 @@ class CExt4GroupDesc:CExt2GroupDesc //s_desc_size bytes, at least 64.
 	U32 bg_block_bitmap_hi,
 		bg_inode_bitmap_hi,
 		bg_inode_table_hi;
-	U8	bg_reserved_hi[20];
+	U16 bg_free_blocks_count_hi, //The counts always fit in the low half with blocks of 4K or less.
+		bg_free_inodes_count_hi,
+		bg_used_dirs_count_hi,
+		bg_itable_unused_hi;
+	U32 bg_exclude_bitmap_hi;
+	U16 bg_block_bitmap_csum_hi,
+		bg_inode_bitmap_csum_hi;
+	U32 bg_reserved;
 };
 
 class CExt4ExtentHeader //Start of each extent tree node, followed by the entries.
@@ -185,7 +228,25 @@ class CExt2Inode //First 128 bytes of an inode. s_inode_size can be larger.
 		i_file_acl,
 		i_size_high, //i_dir_acl in revision 0
 		i_faddr;
-	U8	i_osd2[12];
+	U16 i_blocks_hi, //ext4
+		i_file_acl_hi,
+		i_uid_hi,
+		i_gid_hi,
+		i_checksum_lo,
+		i_reserved;
+};
+
+class CExt4InodeExtra //Follows CExt2Inode if inodes are larger. The first i_extra_isize bytes are valid.
+{
+	U16 i_extra_isize,
+		i_checksum_hi;
+	U32 i_ctime_extra, //Bits 0-1: seconds above 32 bits, others nanoseconds.
+		i_mtime_extra,
+		i_atime_extra,
+		i_crtime,
+		i_crtime_extra,
+		i_version_hi,
+		i_projid;
 };
 
 class CExt2DirEntry //Variable length, header only.
@@ -195,6 +256,13 @@ class CExt2DirEntry //Variable length, header only.
 	U8	name_len,
 		file_type; //High byte of a 16-bit name_len without the filetype feature.
 }; //Name follows the 8-byte header.
+
+#define EXT4_FT_DIR_CSUM	0xDE
+
+class CExt4DirTail:CExt2DirEntry //Last 12 bytes of each directory block with metadata_csum. Looks like an unused entry.
+{
+	U32 det_checksum;
+};
 
 //The journal is a file.  All of its numbers are big-endian.
 #define EXT2_JNL_MAGIC			0xC03B3998
@@ -265,6 +333,7 @@ class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
 {
 	CExt2SuperBlk	 sb;
 	CExt2GroupDesc	*gdt;
+	U8				*gdt_dirty; //For each block of gdt: must be written.
 	I64				 blk_size,
 					 sects_per_blk,
 					 ptrs_per_blk,
@@ -274,12 +343,14 @@ class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
 					 blocks,
 					 desc_size,
 					 gdt_blks,
-					 bmp_blk;	//Block number cached in bmp, 0 = none.
+					 bmp_blk,	//Block number cached in bmp, 0 = none.
+					 bmp_grp;	//The group it belongs to.
 	U8				*bmp;		//One cached bitmap block (write support).
 	CExt2JnlTag		*jnl;		//Blocks to read from the journal instead, sorted by blk.
 	I64				 jnl_cnt,
 					 jnl_csum;	//Checksums in the journal: 0 = none, or version 2 or 3.
 	U32				 jnl_seed,
+					 seed,		//Start value of the metadata checksums.
 					*crc_table;
 	Bool			 filetype,
 					 large_file,
@@ -287,6 +358,9 @@ class CExt2Info //Per-drive state, see $LK,"Ext2Init",A="MN:Ext2Init"$().
 					 extents,
 					 grp_flags, //bg_flags is valid
 					 ext4,
+					 csum,		//metadata_csum: all metadata has a CRC-32C.
+					 gdt_csum,	//Older ext4: only the group descriptors have a checksum, a CRC-16.
+					 bmp_ino,	//bmp is an inode bitmap.
 					 bmp_dirty,
 					 state_marked; //s_state on disk is "not clean" until Ext2MetaFlush.
 };
@@ -357,6 +431,26 @@ I64 Ext2GroupInoTable(CExt2Info *info, I64 g)
 	return gd->bg_inode_table;
 }
 
+I64 Ext2FreeBlks(CExt2Info *info)
+{
+	if (info->desc_size >= sizeof(CExt4GroupDesc))
+		return info->sb.s_free_blocks_count | info->sb.s_free_blocks_count_hi << 32;
+	return info->sb.s_free_blocks_count;
+}
+
+U0 Ext2FreeBlksAdd(CExt2Info *info, I64 n)
+{
+	n += Ext2FreeBlks(info);
+	info->sb.s_free_blocks_count = n & 0xFFFFFFFF;
+	if (info->desc_size >= sizeof(CExt4GroupDesc))
+		info->sb.s_free_blocks_count_hi = n >> 32;
+}
+
+U0 Ext2GroupDirty(CExt2Info *info, I64 g)
+{//Call after changing the descriptor of group g.
+	info->gdt_dirty[g * info->desc_size / info->blk_size] = TRUE;
+}
+
 U32 *Ext2CrcTableNew()
 {//For CRC-32C.
 	U32 *res = SysMAlloc(256 * sizeof(U32));
@@ -388,6 +482,106 @@ I64 Ext2Crc(CExt2Info *info, I64 crc, U8 *buf, I64 len)
 	}
 
 	return crc;
+}
+
+I64 Ext2SuperBlkCsum(CExt2Info *info)
+{
+	return Ext2Crc(info, 0xFFFFFFFF, &info->sb, offset(CExt2SuperBlk.s_checksum));
+}
+
+I64 Ext2Crc16(I64 crc, U8 *buf, I64 len)
+{
+	I64 i;
+
+	while (len > 0)
+	{
+		crc ^= *buf;
+		for (i = 0; i < 8; i++)
+			if (crc & 1)
+				crc = crc >> 1 ^ 0xA001;
+			else
+				crc >>= 1;
+		buf++;
+		len--;
+	}
+
+	return crc;
+}
+
+I64 Ext2GroupCsum(CExt2Info *info, I64 g)
+{//What bg_checksum must be. It is left out of its own checksum, or counts as zero.
+	U8	*gd = Ext2Group(info, g);
+	I64	 crc, off = offset(CExt2GroupDesc.bg_checksum), rest = off + sizeof(U16);
+	U32	 group = g;
+	U16	 zero = 0;
+
+	if (info->csum)
+	{
+		crc = Ext2Crc(info, info->seed, &group, sizeof(U32));
+		crc = Ext2Crc(info, crc, gd, off);
+		crc = Ext2Crc(info, crc, &zero, sizeof(U16));
+		return Ext2Crc(info, crc, gd + rest, info->desc_size - rest) & 0xFFFF;
+	}
+	crc = Ext2Crc16(0xFFFF, info->sb.s_uuid, 16);
+	crc = Ext2Crc16(crc, &group, sizeof(U32));
+	crc = Ext2Crc16(crc, gd, off);
+
+	return Ext2Crc16(crc, gd + rest, info->desc_size - rest);
+}
+
+Bool Ext2CsumsCheck(CExt2Info *info)
+{//Are the checksums of the superblock and the group descriptors right?
+	CExt2GroupDesc	*gd;
+	I64				 g;
+
+	if (info->csum && Ext2SuperBlkCsum(info) != info->sb.s_checksum)
+		return FALSE;
+	if (info->grp_flags)
+		for (g = 0; g < info->groups; g++)
+		{
+			gd = Ext2Group(info, g);
+			if (Ext2GroupCsum(info, g) != gd->bg_checksum)
+				return FALSE;
+		}
+
+	return TRUE;
+}
+
+I64 Ext2InodeSeed(CExt2Info *info, I64 ino, I64 generation)
+{//Start value of the checksums of inode ino, its extent tree and its directory blocks.
+	U32 n[2];
+
+	n[0] = ino;
+	n[1] = generation;
+
+	return Ext2Crc(info, info->seed, n, sizeof(U32) * 2);
+}
+
+Bool Ext2InodeCsum(CExt2Info *info, I64 ino, U8 *raw, Bool set=FALSE)
+{//Check, or set, the checksum of a whole on-disk inode.
+	CExt2Inode		*inode = raw;
+	CExt4InodeExtra	*extra = raw + sizeof(CExt2Inode);
+	I64				 crc, lo = inode->i_checksum_lo, hi = 0;
+	Bool			 has_hi = info->inode_size > sizeof(CExt2Inode) && extra->i_extra_isize >= sizeof(U16) * 2, res;
+
+	inode->i_checksum_lo = 0;
+	if (has_hi)
+	{
+		hi = extra->i_checksum_hi;
+		extra->i_checksum_hi = 0;
+	}
+	crc = Ext2Crc(info, Ext2InodeSeed(info, ino, inode->i_generation), raw, info->inode_size);
+	res = crc & 0xFFFF == lo && (!has_hi || crc >> 16 == hi);
+	if (set)
+	{
+		lo = crc & 0xFFFF;
+		hi = crc >> 16;
+	}
+	inode->i_checksum_lo = lo;
+	if (has_hi)
+		extra->i_checksum_hi = hi;
+
+	return res;
 }
 
 I64 Ext2JnlFind(CExt2Info *info, I64 blk)
@@ -529,6 +723,7 @@ U0 Ext2Free(CDrive *drive)
 	if (info)
 	{
 		Free(info->gdt);
+		Free(info->gdt_dirty);
 		Free(info->bmp);
 		Free(info->jnl);
 		Free(info->crc_table);
@@ -566,7 +761,22 @@ U0 Ext2InfoFill(CExt2Info *info)
 							  (EXT4_FEATURE_RO_COMPAT_GDT_CSUM | EXT4_FEATURE_RO_COMPAT_METADATA_CSUM));
 		if (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT)
 			info->desc_size = sb->s_desc_size;
-		if (info->ext4)
+		info->csum			= ToBool(sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM);
+		info->gdt_csum		= info->grp_flags && !info->csum;
+		if (info->csum)
+		{
+			if (!info->crc_table)
+				info->crc_table = Ext2CrcTableNew;
+			if (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED)
+				info->seed = sb->s_checksum_seed;
+			else
+				info->seed = Ext2Crc(info, 0xFFFFFFFF, sb->s_uuid, 16);
+		}
+		if (info->ext4 && (sb->s_feature_incompat & ~EXT4_INCOMPAT_WRITABLE ||
+				sb->s_feature_ro_compat & ~EXT4_RO_COMPAT_WRITABLE ||
+				sb->s_state & (EXT2_VALID_FS | EXT2_ERROR_FS) != EXT2_VALID_FS || sb->s_last_orphan ||
+				info->csum && sb->s_checksum_type != EXT4_CSUM_TYPE_CRC32C ||
+				!info->extents && info->blocks > 0x100000000))
 			info->read_only = TRUE;
 	}
 	info->gdt_blks = (info->groups * info->desc_size + info->blk_size - 1) / info->blk_size;
@@ -578,7 +788,9 @@ Bool Ext2GroupsRead(CDrive *drive)
 	I64			 first = info->sb.s_first_data_block + 1;
 
 	Free(info->gdt);
-	info->gdt = SysCAlloc(info->gdt_blks * info->blk_size);
+	Free(info->gdt_dirty);
+	info->gdt		= SysCAlloc(info->gdt_blks * info->blk_size);
+	info->gdt_dirty	= SysCAlloc(info->gdt_blks);
 
 	return first + info->gdt_blks <= info->blocks && Ext2BlkRead(drive, info->gdt, first, info->gdt_blks) &&
 			Ext2GroupsCheck(info);
@@ -613,6 +825,7 @@ extern Bool Ext2JnlIsEmpty(CDrive *drive);
 Bool Ext2Init(CDrive *drive)
 {//Load superblock and group descriptors. Returns FALSE (drive unchanged) if not usable ext2.
 	CExt2Info	*info;
+	I64			 g, blks = 0, inodes = 0;
 	Bool		 dirty, complete, ok;
 
 	if (!Ext2Probe(drive))
@@ -644,11 +857,23 @@ Bool Ext2Init(CDrive *drive)
 	if (!info->read_only && info->sb.s_rev_level != EXT2_GOOD_OLD_REV &&
 			info->sb.s_feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL && !Ext2JnlIsEmpty(drive))
 		info->read_only = TRUE;
+	if (!info->read_only && !Ext2CsumsCheck(info))
+	{
+		"%C: has wrong checksums. It is read-only until e2fsck has been run in Linux.\n", Drive2Letter(drive);
+		info->read_only = TRUE;
+	}
 	drive->root_clus	= EXT2_ROOT_INO;
 	drive->spc			= info->sects_per_blk;
 	drive->fs_type		= FSt_EXT2;
 	if (dirty)
 	{
+		for (g = 0; g < info->groups; g++)
+		{//Linux doesn't keep the totals up to date while a volume is in use, but adds them up when it mounts it.
+			blks	+= Ext2Group(info, g)->bg_free_blocks_count;
+			inodes	+= Ext2Group(info, g)->bg_free_inodes_count;
+		}
+		Ext2FreeBlksAdd(info, blks - Ext2FreeBlks(info));
+		info->sb.s_free_inodes_count = inodes;
 		"%C: was not shut down cleanly. ", Drive2Letter(drive);
 		if (complete)
 			"Its newest changes are read from the journal.\n";
@@ -659,41 +884,63 @@ Bool Ext2Init(CDrive *drive)
 	return TRUE;
 }
 
+U8 *Ext2InodeRawRead(CDrive *drive, I64 ino, I64 *_off, I64 *_sect=NULL, I64 *_count=NULL)
+{//MAlloc()ed disk blocks with the whole of inode ino (1-based) at byte *_off. NULL if it can't be read.
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 group, byte, blk, sect, count, unit;
+	U8			*buf;
+	Bool		 ok;
+
+	if (!(1 <= ino <= info->sb.s_inodes_count))
+		return NULL;
+	group	= (ino - 1) / info->sb.s_inodes_per_group;
+	byte	= (ino - 1) % info->sb.s_inodes_per_group * info->inode_size;
+	if (info->jnl_cnt)
+		unit = info->blk_size; //The whole block, because it can be in the journal.
+	else
+		unit = MaxI64(BLK_SIZE, info->inode_size);
+	blk		= Ext2GroupInoTable(info, group) + byte / info->blk_size;
+	sect	= drive->drv_offset + blk * info->sects_per_blk + byte % info->blk_size / unit * unit >> BLK_SIZE_BITS;
+	count	= unit >> BLK_SIZE_BITS;
+	buf		= MAlloc(unit);
+	if (info->jnl_cnt)
+		ok = Ext2BlkRead(drive, buf, blk, 1);
+	else
+		ok = BlkRead(drive, buf, sect, count);
+	if (!ok)
+	{
+		Free(buf);
+		return NULL;
+	}
+	*_off = byte % unit;
+	if (_sect)
+		*_sect = sect;
+	if (_count)
+		*_count = count;
+
+	return buf;
+}
+
 Bool Ext2InodeRead(CDrive *drive, I64 ino, CExt2Inode *res)
 {//Read the first 128 bytes of inode ino (1-based).
 	CExt2Info	*info = Ext2Info(drive);
-	I64			 group, idx, byte, sect;
+	I64			 off;
 	U8			*buf;
+	Bool		 ok = TRUE;
 
 	MemSet(res, 0, sizeof(CExt2Inode));
-	if (!(1 <= ino <= info->sb.s_inodes_count))
+	if (!(buf = Ext2InodeRawRead(drive, ino, &off)))
 		return FALSE;
-	group	= (ino - 1) / info->sb.s_inodes_per_group;
-	idx		= (ino - 1) % info->sb.s_inodes_per_group;
-	byte	= idx * info->inode_size;
-	if (info->jnl_cnt)
-	{//The whole block, because it can be in the journal.
-		buf = MAlloc(info->blk_size);
-		if (!Ext2BlkRead(drive, buf, Ext2GroupInoTable(info, group) + byte / info->blk_size, 1))
-		{
-			Free(buf);
-			return FALSE;
-		}
-		MemCopy(res, buf + byte % info->blk_size, sizeof(CExt2Inode));
-		Free(buf);
-		return TRUE;
+	if (info->csum && !info->read_only && !Ext2InodeCsum(info, ino, buf + off))
+	{//What it says could make a write destroy something else.
+		PrintErr("Damaged inode %d: wrong checksum.\n", ino);
+		ok = FALSE;
 	}
-	sect	= drive->drv_offset + Ext2GroupInoTable(info, group) * info->sects_per_blk + byte >> BLK_SIZE_BITS;
-	buf		= MAlloc(BLK_SIZE);
-	if (!BlkRead(drive, buf, sect, 1))
-	{
-		Free(buf);
-		return FALSE;
-	}
-	MemCopy(res, buf + byte & (BLK_SIZE - 1), sizeof(CExt2Inode));
+	else
+		MemCopy(res, buf + off, sizeof(CExt2Inode));
 	Free(buf);
 
-	return TRUE;
+	return ok;
 }
 
 I64 Ext2InodeSize(CDrive *drive, CExt2Inode *inode)
@@ -746,6 +993,14 @@ I64 Ext2MapPtr(CDrive *drive, CExt2Map *map, I64 level, I64 blk, I64 idx)
 	return ptrs[idx];
 }
 
+U0 Ext4ExtentHeaderCheck(CExt4ExtentHeader *eh, I64 size, I64 depth)
+{//Throws if this can't be an extent tree node of size bytes. depth -1 is the root's: not known yet.
+	if (eh->eh_magic != EXT4_EXTENT_MAGIC || eh->eh_entries > eh->eh_max ||
+			sizeof(CExt4ExtentHeader) + eh->eh_max * sizeof(CExt4Extent) > size ||
+			depth < 0 && eh->eh_depth > EXT4_EXTENT_MAX_DEPTH || depth >= 0 && eh->eh_depth != depth)
+		throw('Ext2');
+}
+
 I64 Ext4ExtentMap(CDrive *drive, CExt2Inode *inode, I64 lblk, CExt2Map *map)
 {//File block lblk to disk block with an extent tree. 0 = hole. Throws if the tree is damaged.
 	CExt2Info			*info = Ext2Info(drive);
@@ -763,10 +1018,7 @@ I64 Ext4ExtentMap(CDrive *drive, CExt2Inode *inode, I64 lblk, CExt2Map *map)
 	}
 	while (TRUE)
 	{
-		if (eh->eh_magic != EXT4_EXTENT_MAGIC || eh->eh_entries > eh->eh_max ||
-				sizeof(CExt4ExtentHeader) + eh->eh_max * sizeof(CExt4Extent) > size ||
-				depth < 0 && eh->eh_depth > EXT4_EXTENT_MAX_DEPTH || depth >= 0 && eh->eh_depth != depth)
-			throw('Ext2');
+		Ext4ExtentHeaderCheck(eh, size, depth);
 		depth = eh->eh_depth;
 		ex = eh(U8 *) + sizeof(CExt4ExtentHeader);
 		found = NULL;
@@ -1092,7 +1344,8 @@ Bool Ext2JnlWalk(CExt2Jnl *j, CExt2JnlSuperBlk *jsb, U8 *buf, I64 *_n)
 		info->jnl_csum = 2;
 	if (info->jnl_csum)
 	{
-		info->crc_table = Ext2CrcTableNew;
+		if (!info->crc_table)
+			info->crc_table = Ext2CrcTableNew;
 		info->jnl_seed = 0xFFFFFFFF;
 		if (!Ext2JnlCsumCheck(info, jsb, offset(CExt2JnlSuperBlk.s_checksum), sizeof(CExt2JnlSuperBlk)))
 			return FALSE;
@@ -1263,11 +1516,18 @@ Bool Ext2DirEntryNext(CDrive *drive, U8 *dir, I64 dir_size, I64 *_pos, I64 *_ino
 	return FALSE;
 }
 
+I64 Ext2InodeAcl(CExt2Info *info, CExt2Inode *inode)
+{//Block with the extended attributes, 0 if there is none.
+	if (info->desc_size >= sizeof(CExt4GroupDesc))
+		return inode->i_file_acl | inode->i_file_acl_hi << 32;
+	return inode->i_file_acl;
+}
+
 Bool Ext2LinkIsFast(CDrive *drive, CExt2Inode *inode)
 {//Is it a symbolic link with its target in i_block? Then that has no block numbers.
 	I64 xattr_blks = 0;
 
-	if (inode->i_file_acl)
+	if (Ext2InodeAcl(Ext2Info(drive), inode))
 		xattr_blks = Ext2Info(drive)->sects_per_blk;
 	return inode->i_mode & EXT2_S_IFMT == EXT2_S_IFLNK && !(inode->i_flags & EXT4_EXTENTS_FL) &&
 			inode->i_blocks <= xattr_blks;
@@ -1672,27 +1932,55 @@ CDirEntry *Ext2FilesFind(U8 *files_find_mask, I64 fuf_flags, CDirEntry *parent=N
 #define EXT2_MODE_LINK		0xA1FF //Symbolic link rwxrwxrwx
 #define EXT2_XATTR_MAGIC	0xEA020000
 
-class CExt2BlkList //Growable list of block numbers.
+class CExt2BlkRun
 {
-	I64 *b;
-	I64	 n;
-	I64	 cap;
+	I64 blk,
+		count;
 };
 
-U0 Ext2ListAdd(CExt2BlkList *l, I64 b)
+class CExt2BlkList //Growable list of blocks.
 {
-	I64 *tmp;
+	CExt2BlkRun *r;
+	I64			 n,		//Runs
+				 cap,
+				 blks;	//Blocks in all of them
+};
 
+U0 Ext2ListAdd(CExt2BlkList *l, I64 blk, I64 count=1)
+{
+	CExt2BlkRun *tmp;
+
+	l->blks += count;
+	if (l->n)
+	{
+		tmp = &l->r[l->n - 1];
+		if (tmp->blk + tmp->count == blk)
+		{
+			tmp->count += count;
+			return;
+		}
+	}
 	if (l->n == l->cap)
 	{
 		l->cap = MaxI64(64, l->cap * 2);
-		tmp = MAlloc(l->cap * sizeof(I64));
-		MemCopy(tmp, l->b, l->n * sizeof(I64));
-		Free(l->b);
-		l->b = tmp;
+		tmp = MAlloc(l->cap * sizeof(CExt2BlkRun));
+		MemCopy(tmp, l->r, l->n * sizeof(CExt2BlkRun));
+		Free(l->r);
+		l->r = tmp;
 	}
-	l->b[l->n] = b;
+	tmp = &l->r[l->n];
+	tmp->blk	= blk;
+	tmp->count	= count;
 	l->n++;
+}
+
+U0 Ext2SuperBlkWrite(CDrive *drive)
+{
+	CExt2Info *info = Ext2Info(drive);
+
+	if (info->csum)
+		info->sb.s_checksum = Ext2SuperBlkCsum(info);
+	BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
 }
 
 U0 Ext2StateMark(CDrive *drive)
@@ -1705,7 +1993,7 @@ U0 Ext2StateMark(CDrive *drive)
 	if (!info->state_marked && info->sb.s_state & EXT2_VALID_FS)
 	{
 		info->sb.s_state &= ~EXT2_VALID_FS;
-		BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
+		Ext2SuperBlkWrite(drive);
 		BlkFlush(drive);
 		info->state_marked = TRUE;
 	}
@@ -1713,11 +2001,18 @@ U0 Ext2StateMark(CDrive *drive)
 
 U0 Ext2OpAbort(CDrive *drive)
 {//An operation was cut short by an exception: leave the volume "not clean" for good, so that the
-//next successful operation doesn't hide it from e2fsck.
+//next successful operation doesn't hide it from e2fsck. ext4 is not written any more, like in Linux.
 	CExt2Info *info = Ext2Info(drive);
 
 	if (info)
 	{
+		if (info->ext4)
+		{
+			info->bmp_dirty = FALSE;
+			info->bmp_blk	= 0;
+			info->read_only = TRUE;
+			PrintErr("%C: is read-only now, because of an error. Run e2fsck in Linux.\n", Drive2Letter(drive));
+		}
 		info->sb.s_state &= ~EXT2_VALID_FS;
 		info->state_marked = FALSE;
 	}
@@ -1747,38 +2042,210 @@ I64 Ext2Now()
 	return Ext2CDate2Unix(Now);
 }
 
+Bool Ext2GroupHasSuper(I64 g)
+{//sparse_super: superblock and descriptor backups only in groups 0, 1 and powers of 3, 5 and 7.
+	I64 p;
+
+	if (g <= 1)
+		return TRUE;
+	p = 3;
+	while (p < g)
+		p *= 3;
+	if (p == g)
+		return TRUE;
+	p = 5;
+	while (p < g)
+		p *= 5;
+	if (p == g)
+		return TRUE;
+	p = 7;
+	while (p < g)
+		p *= 7;
+	return p == g;
+}
+
+I64 Ext2GroupSuperBlks(CExt2Info *info, I64 g)
+{//Blocks at the start of group g for a copy of the superblock and descriptors, with the room to grow them.
+	CExt2SuperBlk	*sb = &info->sb;
+	Bool			 has = TRUE;
+
+	if (g && sb->s_feature_compat & EXT4_FEATURE_COMPAT_SPARSE_SUPER2)
+		has = g == sb->s_backup_bgs[0] || g == sb->s_backup_bgs[1];
+	else if (sb->s_feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+		has = Ext2GroupHasSuper(g);
+	if (has)
+		return 1 + info->gdt_blks + sb->s_reserved_gdt_blocks;
+	return 0;
+}
+
+I64 Ext2GroupFirst(CExt2Info *info, I64 g)
+{
+	return info->sb.s_first_data_block + g * info->sb.s_blocks_per_group;
+}
+
+I64 Ext2GroupBlks(CExt2Info *info, I64 g)
+{//The last group can be smaller.
+	return MinI64(info->sb.s_blocks_per_group, info->blocks - Ext2GroupFirst(info, g));
+}
+
+U0 Ext2BmpInit(CExt2Info *info, I64 g, Bool ino_bmp)
+{//Make in info->bmp a bitmap that was never written to disk.
+	I64 i, num, blk, itb, first = Ext2GroupFirst(info, g);
+
+	MemSet(info->bmp, 0, info->blk_size);
+	if (ino_bmp)
+		num = info->sb.s_inodes_per_group;
+	else
+	{//Only the metadata that is inside of the group is used. With flex_bg it can be in another one.
+		num = Ext2GroupBlks(info, g);
+		for (i = MinI64(Ext2GroupSuperBlks(info, g), num) - 1; i >= 0; i--)
+			Bts(info->bmp, i);
+		itb = (info->sb.s_inodes_per_group * info->inode_size + info->blk_size - 1) / info->blk_size;
+		for (i = -2; i < itb; i++)
+		{
+			if (i == -2)
+				blk = Ext2GroupBlkBmp(info, g);
+			else if (i == -1)
+				blk = Ext2GroupInoBmp(info, g);
+			else
+				blk = Ext2GroupInoTable(info, g) + i;
+			if (first <= blk < first + num)
+				Bts(info->bmp, blk - first);
+		}
+	}
+	for (i = num; i & 7; i++)
+		Bts(info->bmp, i);
+	MemSet(info->bmp + i >> 3, 0xFF, info->blk_size - i >> 3);
+}
+
+Bool Ext2BmpCsum(CExt2Info *info, Bool set=FALSE)
+{//Check, or set, the checksum of the cached bitmap. It is in the group's descriptor.
+	CExt4GroupDesc	*gd = Ext2Group(info, info->bmp_grp);
+	I64				 crc, old;
+	Bool			 has_hi = info->desc_size >= sizeof(CExt4GroupDesc);
+
+	if (info->bmp_ino)
+	{
+		crc = Ext2Crc(info, info->seed, info->bmp, info->sb.s_inodes_per_group >> 3);
+		old = gd->bg_inode_bitmap_csum;
+		if (has_hi)
+			old |= gd->bg_inode_bitmap_csum_hi << 16;
+		if (set)
+		{
+			gd->bg_inode_bitmap_csum = crc & 0xFFFF;
+			if (has_hi)
+				gd->bg_inode_bitmap_csum_hi = crc >> 16;
+		}
+	}
+	else
+	{
+		crc = Ext2Crc(info, info->seed, info->bmp, info->sb.s_blocks_per_group >> 3);
+		old = gd->bg_block_bitmap_csum;
+		if (has_hi)
+			old |= gd->bg_block_bitmap_csum_hi << 16;
+		if (set)
+		{
+			gd->bg_block_bitmap_csum = crc & 0xFFFF;
+			if (has_hi)
+				gd->bg_block_bitmap_csum_hi = crc >> 16;
+		}
+	}
+	if (!has_hi)
+		crc &= 0xFFFF;
+
+	return crc == old;
+}
+
 U0 Ext2BmpFlush(CDrive *drive)
 {
-	CExt2Info *info = Ext2Info(drive);
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2GroupDesc	*gd;
 
 	if (info->bmp_dirty)
 	{
+		if (info->grp_flags)
+		{
+			gd = Ext2Group(info, info->bmp_grp);
+			if (info->bmp_ino)
+				gd->bg_flags &= ~EXT4_BG_INODE_UNINIT;
+			else
+				gd->bg_flags &= ~EXT4_BG_BLOCK_UNINIT;
+			if (info->csum)
+				Ext2BmpCsum(info, TRUE);
+			Ext2GroupDirty(info, info->bmp_grp);
+		}
 		Ext2BlkWrite(drive, info->bmp, info->bmp_blk, 1);
 		info->bmp_dirty = FALSE;
 	}
 }
 
-U8 *Ext2BmpGet(CDrive *drive, I64 blk)
-{//Bitmap block blk through the one-block cache. Set info->bmp_dirty after changing it.
-	CExt2Info *info = Ext2Info(drive);
+Bool Ext2BmpLoad(CDrive *drive, I64 g, Bool ino_bmp)
+{//Get the block or inode bitmap of group g into info->bmp, a cache for one. FALSE if its checksum is wrong.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2GroupDesc	*gd = Ext2Group(info, g);
+	I64				 blk, uninit;
 
-	if (info->bmp_blk != blk)
+	if (ino_bmp)
 	{
-		Ext2BmpFlush(drive);
-		info->bmp_blk = 0;
+		blk		= Ext2GroupInoBmp(info, g);
+		uninit	= EXT4_BG_INODE_UNINIT;
+	}
+	else
+	{
+		blk		= Ext2GroupBlkBmp(info, g);
+		uninit	= EXT4_BG_BLOCK_UNINIT;
+	}
+	if (info->bmp_blk == blk)
+		return TRUE;
+	Ext2BmpFlush(drive);
+	info->bmp_blk = 0;
+	info->bmp_grp = g;
+	info->bmp_ino = ino_bmp;
+	if (info->grp_flags && gd->bg_flags & uninit)
+		Ext2BmpInit(info, g, ino_bmp);
+	else
+	{
 		if (!Ext2BlkRead(drive, info->bmp, blk, 1))
 			throw('Ext2');
-		info->bmp_blk = blk;
+		if (info->csum && !Ext2BmpCsum(info))
+			return FALSE;
+	}
+	info->bmp_blk = blk;
+
+	return TRUE;
+}
+
+U8 *Ext2BmpGet(CDrive *drive, I64 g, Bool ino_bmp=FALSE)
+{//Like $LK,"Ext2BmpLoad",A="MN:Ext2BmpLoad"$(). Set info->bmp_dirty after changing it.
+	CExt2Info *info = Ext2Info(drive);
+
+	if (!Ext2BmpLoad(drive, g, ino_bmp) && !info->read_only)
+	{
+		PrintErr("Damaged bitmap in group %d: wrong checksum.\n", g);
+		throw('Ext2');
 	}
 	return info->bmp;
 }
 
 U0 Ext2MetaFlush(CDrive *drive)
-{//Write the cached bitmap, the group descriptor table and the superblock.
-	CExt2Info *info = Ext2Info(drive);
+{//Write the cached bitmap, the changed blocks of the group descriptor table, and the superblock.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2GroupDesc	*gd;
+	I64				 i, g, per = info->blk_size / info->desc_size;
 
 	Ext2BmpFlush(drive);
-	Ext2BlkWrite(drive, info->gdt, info->sb.s_first_data_block + 1, info->gdt_blks);
+	for (i = 0; i < info->gdt_blks; i++)
+		if (info->gdt_dirty[i])
+		{
+			if (info->grp_flags)
+				for (g = i * per; g < MinI64((i + 1) * per, info->groups); g++)
+				{
+					gd = Ext2Group(info, g);
+					gd->bg_checksum = Ext2GroupCsum(info, g);
+				}
+			Ext2BlkWrite(drive, info->gdt(U8 *) + i * info->blk_size, info->sb.s_first_data_block + 1 + i, 1);
+			info->gdt_dirty[i] = FALSE;
+		}
 	if (info->state_marked)
 	{//Last write of the operation: clean again. (Before the GDT write it would be marked again.)
 		BlkFlush(drive); //Everything else must be on the disk first.
@@ -1786,30 +2253,32 @@ U0 Ext2MetaFlush(CDrive *drive)
 		info->state_marked = FALSE;
 	}
 	info->sb.s_wtime = Ext2Now;
-	BlkWrite(drive, &info->sb, drive->drv_offset + 2, 2);
+	Ext2SuperBlkWrite(drive);
 }
 
 I64 Ext2BlksAlloc(CDrive *drive, I64 goal, I64 count, I64 *res)
 {//First-fit allocation of count blocks, starting in the group of block goal.
 //Block numbers go to res[]. Returns how many were allocated.
 	CExt2Info		*info = Ext2Info(drive);
-	CExt2SuperBlk	*sb = &info->sb;
-	I64				 gi, g, g0, i, first, num, n = 0;
+	CExt2GroupDesc	*gd;
+	I64				 gi, g, g0, i, first, num, n = 0, n0;
 	U8				*bmp;
 
-	g0 = (goal - sb->s_first_data_block) / sb->s_blocks_per_group;
+	g0 = (goal - info->sb.s_first_data_block) / info->sb.s_blocks_per_group;
 	if (!(0 <= g0 < info->groups))
 		g0 = 0;
 	for (gi = 0; gi < info->groups && n < count; gi++)
 	{
-		g = (g0 + gi) % info->groups;
-		if (info->gdt[g].bg_free_blocks_count)
+		g	= (g0 + gi) % info->groups;
+		gd	= Ext2Group(info, g);
+		if (gd->bg_free_blocks_count)
 		{
-			first	= sb->s_first_data_block + g * sb->s_blocks_per_group;
-			num		= MinI64(sb->s_blocks_per_group, sb->s_blocks_count - first);
-			bmp		= Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
+			first	= Ext2GroupFirst(info, g);
+			num		= Ext2GroupBlks(info, g);
+			bmp		= Ext2BmpGet(drive, g);
+			n0 = n;
 			i = 0;
-			while (i < num && n < count && info->gdt[g].bg_free_blocks_count)
+			while (i < num && n < count && gd->bg_free_blocks_count)
 			{
 				if (!(i & 7) && bmp[i >> 3] == 0xFF)
 					i += 8;
@@ -1819,63 +2288,116 @@ I64 Ext2BlksAlloc(CDrive *drive, I64 goal, I64 count, I64 *res)
 					{
 						res[n] = first + i;
 						n++;
-						info->gdt[g].bg_free_blocks_count--;
-						sb->s_free_blocks_count--;
-						info->bmp_dirty = TRUE;
+						gd->bg_free_blocks_count--;
 					}
 					i++;
 				}
+			}
+			if (n > n0)
+			{
+				info->bmp_dirty = TRUE;
+				Ext2GroupDirty(info, g);
+				Ext2FreeBlksAdd(info, n0 - n);
 			}
 		}
 	}
 	return n;
 }
 
-U0 Ext2BlksFree(CDrive *drive, I64 *blks, I64 count)
-{//Mark blocks free. Block numbers 0 and out of range are ignored.
+U0 Ext2RunFree(CDrive *drive, I64 blk, I64 count)
+{//Mark blocks free. Those out of range are ignored.
 	CExt2Info		*info = Ext2Info(drive);
-	CExt2SuperBlk	*sb = &info->sb;
-	I64				 i, b, g;
+	CExt2GroupDesc	*gd;
+	I64				 g, i, num, n;
 	U8				*bmp;
 
-	for (i = 0; i < count; i++)
-		if (sb->s_first_data_block <= blks[i] < sb->s_blocks_count)
+	while (count > 0)
+	{
+		if (!(info->sb.s_first_data_block <= blk < info->blocks))
+			return;
+		g	= (blk - info->sb.s_first_data_block) / info->sb.s_blocks_per_group;
+		i	= (blk - info->sb.s_first_data_block) % info->sb.s_blocks_per_group;
+		num	= MinI64(count, Ext2GroupBlks(info, g) - i);
+		gd	= Ext2Group(info, g);
+		bmp	= Ext2BmpGet(drive, g);
+		blk += num;
+		count -= num;
+		n = 0;
+		while (num)
 		{
-			b = blks[i] - sb->s_first_data_block;
-			g = b / sb->s_blocks_per_group;
-			bmp = Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
-			if (Btr(bmp, b % sb->s_blocks_per_group))
-			{
-				info->gdt[g].bg_free_blocks_count++;
-				sb->s_free_blocks_count++;
-				info->bmp_dirty = TRUE;
-			}
+			if (Btr(bmp, i))
+				n++;
+			else if (info->ext4)
+				throw('Ext2'); //Two owners, or a wrong bitmap.
+			i++;
+			num--;
 		}
+		if (n)
+		{
+			gd->bg_free_blocks_count += n;
+			info->bmp_dirty = TRUE;
+			Ext2GroupDirty(info, g);
+			Ext2FreeBlksAdd(info, n);
+		}
+	}
+}
+
+U0 Ext2BlksFree(CDrive *drive, I64 *blks, I64 count)
+{
+	I64 i;
+
+	for (i = 0; i < count; i++)
+		Ext2RunFree(drive, blks[i], 1);
+}
+
+U0 Ext2ListFree(CDrive *drive, CExt2BlkList *l)
+{//Mark the blocks in l free, and empty it.
+	I64 i;
+
+	for (i = 0; i < l->n; i++)
+		Ext2RunFree(drive, l->r[i].blk, l->r[i].count);
+	Free(l->r);
+	MemSet(l, 0, sizeof(CExt2BlkList));
 }
 
 I64 Ext2InodeAlloc(CDrive *drive, I64 goal_group, Bool is_dir)
 {//Allocate an inode, trying goal_group first. Returns its number, 0 if none is free.
-	CExt2Info	*info = Ext2Info(drive);
-	I64			 gi, g, i, ino, ipg = info->sb.s_inodes_per_group;
-	U8			*bmp;
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2GroupDesc	*gd;
+	I64				 gi, g, i, ino, ipg = info->sb.s_inodes_per_group, never;
+	U8				*bmp;
 
 	for (gi = 0; gi < info->groups; gi++)
 	{
-		g = (goal_group + gi) % info->groups;
-		if (info->gdt[g].bg_free_inodes_count)
+		g	= (goal_group + gi) % info->groups;
+		gd	= Ext2Group(info, g);
+		if (gd->bg_free_inodes_count)
 		{
-			bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
+			bmp = Ext2BmpGet(drive, g, TRUE);
 			for (i = 0; i < ipg; i++)
 			{
 				ino = g * ipg + i + 1;
-				if (ino >= info->first_ino && !Bt(bmp, i))
+				if (info->first_ino <= ino <= info->sb.s_inodes_count && !Bt(bmp, i))
 				{
+					if (info->grp_flags)
+					{//Inodes up to this one are in use now, so e2fsck and Linux must look at them.
+						never = gd->bg_itable_unused;
+						if (gd->bg_flags & EXT4_BG_INODE_UNINIT)
+							never = ipg;
+						gd->bg_itable_unused = MinI64(never, ipg - 1 - i);
+					}
 					Bts(bmp, i);
 					info->bmp_dirty = TRUE;
-					info->gdt[g].bg_free_inodes_count--;
+					gd->bg_free_inodes_count--;
 					info->sb.s_free_inodes_count--;
 					if (is_dir)
-						info->gdt[g].bg_used_dirs_count++;
+						gd->bg_used_dirs_count++;
+					Ext2GroupDirty(info, g);
+					if (info->grp_flags && gd->bg_flags & EXT4_BG_BLOCK_UNINIT)
+					{//Linux doesn't expect used inodes without a block bitmap.
+						Ext2BmpGet(drive, g);
+						info->bmp_dirty = TRUE;
+					}
 					return ino;
 				}
 			}
@@ -1886,43 +2408,72 @@ I64 Ext2InodeAlloc(CDrive *drive, I64 goal_group, Bool is_dir)
 
 U0 Ext2InodeFree(CDrive *drive, I64 ino, Bool is_dir)
 {//Clear inode ino in its bitmap.
-	CExt2Info	*info = Ext2Info(drive);
-	I64			 g = (ino - 1) / info->sb.s_inodes_per_group;
-	U8			*bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
+	CExt2Info		*info = Ext2Info(drive);
+	I64				 g = (ino - 1) / info->sb.s_inodes_per_group;
+	U8				*bmp = Ext2BmpGet(drive, g, TRUE);
+	CExt2GroupDesc	*gd = Ext2Group(info, g);
 
 	if (Btr(bmp, (ino - 1) % info->sb.s_inodes_per_group))
 	{
 		info->bmp_dirty = TRUE;
-		info->gdt[g].bg_free_inodes_count++;
+		gd->bg_free_inodes_count++;
 		info->sb.s_free_inodes_count++;
-		if (is_dir && info->gdt[g].bg_used_dirs_count)
-			info->gdt[g].bg_used_dirs_count--;
+		if (is_dir && gd->bg_used_dirs_count)
+			gd->bg_used_dirs_count--;
+		Ext2GroupDirty(info, g);
 	}
+	else if (info->ext4)
+		throw('Ext2');
+}
+
+U0 Ext4InodeExtraSet(CExt2Info *info, U8 *raw, CExt2Inode *inode, Bool is_new)
+{//Set the part of an on-disk inode after the first 128 bytes, which still are the old ones.
+	CExt2Inode		*old = raw;
+	CExt4InodeExtra	*x = raw + sizeof(CExt2Inode);
+	I64				 max = info->inode_size - sizeof(CExt2Inode), size = sizeof(CExt4InodeExtra);
+
+	if (is_new)
+	{
+		if (info->sb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE && !(info->sb.s_want_extra_isize & 3) &&
+				size < info->sb.s_want_extra_isize <= max)
+			size = info->sb.s_want_extra_isize;
+		x->i_extra_isize	= size;
+		x->i_crtime			= inode->i_ctime;
+		x->i_crtime_extra	= inode->i_ctime >> 31; //Linux takes the seconds as signed: times after 2038 need bit 32.
+	}
+	else
+	{
+		size = x->i_extra_isize;
+		if (size > max || size & 3)
+			throw('Ext2');
+	}
+	if (size >= offset(CExt4InodeExtra.i_ctime_extra) + sizeof(U32) && (is_new || old->i_ctime != inode->i_ctime))
+		x->i_ctime_extra = inode->i_ctime >> 31;
+	if (size >= offset(CExt4InodeExtra.i_mtime_extra) + sizeof(U32) && (is_new || old->i_mtime != inode->i_mtime))
+		x->i_mtime_extra = inode->i_mtime >> 31;
+	if (size >= offset(CExt4InodeExtra.i_atime_extra) + sizeof(U32) && (is_new || old->i_atime != inode->i_atime))
+		x->i_atime_extra = inode->i_atime >> 31;
 }
 
 Bool Ext2InodeWrite(CDrive *drive, I64 ino, CExt2Inode *inode, Bool clear=FALSE)
 {//Write the first 128 bytes of inode ino. clear zeroes the whole on-disk inode first (new inodes).
 	CExt2Info	*info = Ext2Info(drive);
-	I64			 group, idx, byte, sect, off;
-	U8			*buf;
+	I64			 off, sect, count;
+	U8			*buf, *raw;
 	Bool		 res;
 
-	if (!(1 <= ino <= info->sb.s_inodes_count))
+	if (!(buf = Ext2InodeRawRead(drive, ino, &off, &sect, &count)))
 		return FALSE;
-	group	= (ino - 1) / info->sb.s_inodes_per_group;
-	idx		= (ino - 1) % info->sb.s_inodes_per_group;
-	byte	= idx * info->inode_size;
-	sect	= drive->drv_offset + info->gdt[group].bg_inode_table * info->sects_per_blk + byte >> BLK_SIZE_BITS;
-	off		= byte & (BLK_SIZE - 1);
-	buf		= MAlloc(BLK_SIZE);
-	if (res = BlkRead(drive, buf, sect, 1))
-	{
-		if (clear)
-			MemSet(buf + off, 0, MinI64(info->inode_size, BLK_SIZE - off));
-		MemCopy(buf + off, inode, sizeof(CExt2Inode));
-		Ext2StateMark(drive);
-		res = BlkWrite(drive, buf, sect, 1);
-	}
+	raw = buf + off;
+	if (clear)
+		MemSet(raw, 0, info->inode_size);
+	if (info->ext4 && info->inode_size > sizeof(CExt2Inode))
+		Ext4InodeExtraSet(info, raw, inode, clear);
+	MemCopy(raw, inode, sizeof(CExt2Inode));
+	if (info->csum)
+		Ext2InodeCsum(info, ino, raw, TRUE);
+	Ext2StateMark(drive);
+	res = BlkWrite(drive, buf, sect, count);
 	Free(buf);
 
 	return res;
@@ -1936,7 +2487,7 @@ U0 Ext2IndCollect(CDrive *drive, I64 blk, I64 level, CExt2BlkList *l)
 
 	if (!blk)
 		return;
-	if (!(info->sb.s_first_data_block < blk < info->sb.s_blocks_count))
+	if (!(info->sb.s_first_data_block < blk < info->blocks))
 		throw('Ext2');
 	ind = MAlloc(info->blk_size);
 	if (!Ext2BlkRead(drive, ind, blk, 1))
@@ -1956,18 +2507,102 @@ U0 Ext2IndCollect(CDrive *drive, I64 blk, I64 level, CExt2BlkList *l)
 	Ext2ListAdd(l, blk);
 }
 
-U0 Ext2InodeBlksCollect(CDrive *drive, CExt2Inode *inode, CExt2BlkList *l)
-{//Every data and indirect block of inode (not the extended attribute block).
-	I64 i;
+Bool Ext4ExtentBlkCsum(CExt2Info *info, I64 seed, CExt4ExtentHeader *eh, Bool set=FALSE)
+{//Check, or set, the checksum of an extent tree block. It follows the room for entries.
+	I64	 len = sizeof(CExt4ExtentHeader) + eh->eh_max * sizeof(CExt4Extent), crc;
+	U32	*tail = eh(U8 *) + len;
+	Bool res;
+
+	if (len + sizeof(U32) > info->blk_size)
+		return FALSE;
+	crc = Ext2Crc(info, seed, eh, len);
+	res = *tail == crc;
+	if (set)
+		*tail = crc;
+
+	return res;
+}
+
+U0 Ext4ExtentCollect(CDrive *drive, CExt4ExtentHeader *eh, I64 size, I64 depth, I64 seed, CExt2BlkList *l)
+{//Add the blocks of an extent tree node's extents and of all nodes below it to l.
+	CExt2Info			*info = Ext2Info(drive);
+	CExt4Extent			*ex;
+	CExt4ExtentIdx		*idx;
+	CExt4ExtentHeader	*sub;
+	I64					 i, blk, len;
+
+	Ext4ExtentHeaderCheck(eh, size, depth);
+	ex = eh(U8 *) + sizeof(CExt4ExtentHeader);
+	for (i = 0; i < eh->eh_entries; i++, ex++)
+		if (eh->eh_depth)
+		{
+			idx = ex;
+			blk = idx->ei_leaf_lo | idx->ei_leaf_hi << 32;
+			if (!(info->sb.s_first_data_block < blk < info->blocks))
+				throw('Ext2');
+			sub = MAlloc(info->blk_size);
+			try
+			{
+				if (!Ext2BlkRead(drive, sub, blk, 1))
+					throw('Ext2');
+				Ext4ExtentHeaderCheck(sub, info->blk_size, eh->eh_depth - 1);
+				if (info->csum && !Ext4ExtentBlkCsum(info, seed, sub))
+				{
+					PrintErr("Damaged extent tree: wrong checksum.\n");
+					throw('Ext2');
+				}
+				Ext4ExtentCollect(drive, sub, info->blk_size, eh->eh_depth - 1, seed, l);
+			}
+			catch
+				Free(sub); //and up
+			Free(sub);
+			Ext2ListAdd(l, blk);
+		}
+		else
+		{//Unwritten ones have blocks, too.
+			len = ex->ee_len;
+			if (len > EXT4_EXTENT_MAX_LEN)
+				len -= EXT4_EXTENT_MAX_LEN;
+			blk = ex->ee_start_lo | ex->ee_start_hi << 32;
+			if (!len || !(info->sb.s_first_data_block < blk <= info->blocks - len))
+				throw('Ext2');
+			Ext2ListAdd(l, blk, len);
+		}
+}
+
+U0 Ext2InodeBlksCollect(CDrive *drive, I64 ino, CExt2Inode *inode, CExt2BlkList *l)
+{//Every data, indirect and extent tree block of inode (not the extended attribute block).
+	CExt2Info	*info = Ext2Info(drive);
+	I64			 i, seed = 0;
 
 	if (Ext2LinkIsFast(drive, inode))
 		return;
+	if (info->extents && inode->i_flags & EXT4_EXTENTS_FL)
+	{
+		if (info->csum)
+			seed = Ext2InodeSeed(info, ino, inode->i_generation);
+		Ext4ExtentCollect(drive, inode->i_block, sizeof(U32) * EXT2_N_BLOCKS, -1, seed, l);
+		return;
+	}
 	for (i = 0; i < EXT2_NDIR_BLOCKS; i++)
 		if (inode->i_block[i])
 			Ext2ListAdd(l, inode->i_block[i]);
 	Ext2IndCollect(drive, inode->i_block[EXT2_IND_BLOCK],  0, l);
 	Ext2IndCollect(drive, inode->i_block[EXT2_DIND_BLOCK], 1, l);
 	Ext2IndCollect(drive, inode->i_block[EXT2_TIND_BLOCK], 2, l);
+}
+
+I64 Ext4ExtentMetaCount(CExt2Info *info, I64 n)
+{//Number of extent tree blocks for n extents. Up to 4 fit in the inode.
+	I64 per = (info->blk_size - sizeof(CExt4ExtentHeader)) / sizeof(CExt4Extent), res = 0;
+
+	while (n > 4)
+	{
+		n = (n + per - 1) / per;
+		res += n;
+	}
+
+	return res;
 }
 
 I64 Ext2MetaCount(CDrive *drive, I64 n)
@@ -2011,6 +2646,113 @@ I64 Ext2IndBuild(CDrive *drive, I64 level, I64 *data, I64 count, I64 *meta, I64 
 	return blk;
 }
 
+I64 Ext4ExtentBuild(CDrive *drive, I64 ino, CExt2Inode *inode, I64 *data, I64 n)
+{//Make the extent tree that maps the n file blocks to data[]. Returns the number of tree blocks.
+	CExt2Info			*info = Ext2Info(drive);
+	CExt4ExtentHeader	*eh;
+	CExt4Extent			*ex, *cur, *up;
+	CExt4ExtentIdx		*idx;
+	I64					 per = (info->blk_size - sizeof(CExt4ExtentHeader)) / sizeof(CExt4Extent),
+						 i, run, cnt = 0, depth = 0, m, take, seed = 0, meta = 0, *blks;
+
+	for (i = 0; i < n; i += run)
+	{
+		run = 1;
+		while (i + run < n && run < EXT4_EXTENT_MAX_LEN && data[i + run] == data[i] + run)
+			run++;
+		cnt++;
+	}
+	ex = CAlloc((cnt + 1) * sizeof(CExt4Extent));
+	cur = ex;
+	for (i = 0; i < n; i += run)
+	{
+		run = 1;
+		while (i + run < n && run < EXT4_EXTENT_MAX_LEN && data[i + run] == data[i] + run)
+			run++;
+		cur->ee_block		= i;
+		cur->ee_len			= run;
+		cur->ee_start_lo	= data[i] & 0xFFFFFFFF;
+		cur->ee_start_hi	= data[i] >> 32;
+		cur++;
+	}
+	if (info->csum)
+		seed = Ext2InodeSeed(info, ino, inode->i_generation);
+	while (cnt > 4)
+	{//Put the entries in blocks, and make one entry for each of those.
+		m = (cnt + per - 1) / per;
+		blks = MAlloc(m * sizeof(I64));
+		if (Ext2BlksAlloc(drive, data[0], m, blks) != m)
+			throw('Ext2');
+		up = CAlloc(m * sizeof(CExt4Extent));
+		idx = up;
+		cur = ex;
+		eh = MAlloc(info->blk_size);
+		for (i = 0; i < m; i++)
+		{
+			take = MinI64(per, cnt);
+			MemSet(eh, 0, info->blk_size);
+			eh->eh_magic	= EXT4_EXTENT_MAGIC;
+			eh->eh_entries	= take;
+			eh->eh_max		= per;
+			eh->eh_depth	= depth;
+			MemCopy(eh(U8 *) + sizeof(CExt4ExtentHeader), cur, take * sizeof(CExt4Extent));
+			if (info->csum)
+				Ext4ExtentBlkCsum(info, seed, eh, TRUE);
+			Ext2BlkWrite(drive, eh, blks[i], 1);
+			idx->ei_block	= cur->ee_block;
+			idx->ei_leaf_lo	= blks[i] & 0xFFFFFFFF;
+			idx->ei_leaf_hi	= blks[i] >> 32;
+			idx++;
+			cur += take;
+			cnt -= take;
+		}
+		Free(eh);
+		Free(blks);
+		Free(ex);
+		ex = up;
+		cnt = m;
+		meta += m;
+		depth++;
+	}
+	MemSet(inode->i_block, 0, sizeof(U32) * EXT2_N_BLOCKS);
+	eh = inode->i_block;
+	eh->eh_magic	= EXT4_EXTENT_MAGIC;
+	eh->eh_entries	= cnt;
+	eh->eh_max		= 4;
+	eh->eh_depth	= depth;
+	MemCopy(eh(U8 *) + sizeof(CExt4ExtentHeader), ex, cnt * sizeof(CExt4Extent));
+	Free(ex);
+	inode->i_flags |= EXT4_EXTENTS_FL;
+
+	return meta;
+}
+
+U0 Ext2IndTreeBuild(CDrive *drive, CExt2Inode *inode, I64 *blks, I64 n)
+{//Set i_block to map the n file blocks to blks[]. The indirect blocks for it are blks[n..].
+	I64 per = Ext2Info(drive)->ptrs_per_blk, *data, i, rem, cnt, mi = 0;
+
+	for (i = 0; i < n && i < EXT2_NDIR_BLOCKS; i++)
+		inode->i_block[i] = blks[i];
+	data = blks + EXT2_NDIR_BLOCKS;
+	rem = n - EXT2_NDIR_BLOCKS;
+	if (rem > 0)
+	{
+		cnt = MinI64(rem, per);
+		inode->i_block[EXT2_IND_BLOCK] = Ext2IndBuild(drive, 0, data, cnt, blks + n, &mi);
+		data += cnt;
+		rem -= cnt;
+	}
+	if (rem > 0)
+	{
+		cnt = MinI64(rem, per * per);
+		inode->i_block[EXT2_DIND_BLOCK] = Ext2IndBuild(drive, 1, data, cnt, blks + n, &mi);
+		data += cnt;
+		rem -= cnt;
+	}
+	if (rem > 0)
+		inode->i_block[EXT2_TIND_BLOCK] = Ext2IndBuild(drive, 2, data, rem, blks + n, &mi);
+}
+
 Bool Ext2InodeDataWrite(CDrive *drive, I64 ino, CExt2Inode *inode, U8 *buf, I64 size,
 	CExt2BlkList *_old=NULL)
 {//Replace an inode's data with buf: frees the old blocks, allocates and writes new ones and sets
@@ -2019,46 +2761,63 @@ Bool Ext2InodeDataWrite(CDrive *drive, I64 ino, CExt2Inode *inode, U8 *buf, I64 
 //them after writing the inode, so a crash never leaves the on-disk inode pointing at reused blocks.
 	CExt2Info		*info = Ext2Info(drive);
 	CExt2BlkList	 old;
-	I64				 n, meta, *blks, *data, i, run, full, rem, cnt, goal, mi = 0,
-					 per = info->ptrs_per_blk;
+	I64				 n, meta, *blks, i, run, full, cnt, goal;
 	U8				*tmp;
 
 	n = (size + info->blk_size - 1) / info->blk_size;
-	if ((meta = Ext2MetaCount(drive, n)) < 0 || size > 0x7FFFFFFF &&
+	if (info->extents)
+		meta = Ext4ExtentMetaCount(info, n); //At most, when no two blocks are neighbors.
+	else
+		meta = Ext2MetaCount(drive, n);
+	if (meta < 0 || n > 0xFFFFFFFF || size > 0x7FFFFFFF &&
 			(!info->large_file || inode->i_mode & EXT2_S_IFMT != EXT2_S_IFREG))
 	{
 		PrintErr("File too big for this ext2 drive.\n");
 		return FALSE;
 	}
 	MemSet(&old, 0, sizeof(CExt2BlkList));
-	Ext2InodeBlksCollect(drive, inode, &old);
-	if (n + meta > info->sb.s_free_blocks_count + old.n)
+	Ext2InodeBlksCollect(drive, ino, inode, &old);
+	if (n + meta > Ext2FreeBlks(info) + old.blks)
 	{
-		Free(old.b);
+		Free(old.r);
 		PrintErr("Disk Full\n");
 		return FALSE;
 	}
-	if (_old && n + meta <= info->sb.s_free_blocks_count)
+	if (_old && n + meta <= Ext2FreeBlks(info))
 		MemCopy(_old, &old, sizeof(CExt2BlkList));
 	else
 	{
 		if (_old)
 			MemSet(_old, 0, sizeof(CExt2BlkList));
-		Ext2BlksFree(drive, old.b, old.n);
-		Free(old.b);
+		Ext2ListFree(drive, &old);
 	}
 	MemSet(inode->i_block, 0, sizeof(U32) * EXT2_N_BLOCKS);
+	if (info->ext4)
+	{
+		inode->i_flags &= ~(EXT4_HUGE_FILE_FL | EXT4_EOFBLOCKS_FL);
+		inode->i_blocks_hi = 0;
+	}
+	if (info->extents)
+	{
+		cnt = n; //The tree gets its blocks when it is known how many extents there are.
+		if (!n)
+			meta = Ext4ExtentBuild(drive, ino, inode, NULL, 0);
+	}
+	else
+		cnt = n + meta; //Data: blks[0..n-1], indirect blocks: blks[n..].
 	if (n)
 	{
-		blks = MAlloc((n + meta) * sizeof(I64));
-		goal = info->sb.s_first_data_block + (ino - 1) / info->sb.s_inodes_per_group * info->sb.s_blocks_per_group;
-		if ((cnt = Ext2BlksAlloc(drive, goal, n + meta, blks)) != n + meta)
+		blks = MAlloc(cnt * sizeof(I64));
+		goal = Ext2GroupFirst(info, (ino - 1) / info->sb.s_inodes_per_group);
+		if ((i = Ext2BlksAlloc(drive, goal, cnt, blks)) != cnt)
 		{//Free counts didn't match the bitmaps.
-			Ext2BlksFree(drive, blks, cnt);
+			if (info->ext4)
+				throw('Ext2');
+			Ext2BlksFree(drive, blks, i);
 			Free(blks);
 			if (_old)
 			{//Old blocks not freed: still the file's on disk.
-				Free(_old->b);
+				Free(_old->r);
 				MemSet(_old, 0, sizeof(CExt2BlkList));
 			}
 			PrintErr("Disk Full\n");
@@ -2067,7 +2826,6 @@ Bool Ext2InodeDataWrite(CDrive *drive, I64 ino, CExt2Inode *inode, U8 *buf, I64 
 			inode->i_blocks = 0;
 			return FALSE;
 		}
-//Data: blks[0..n-1], indirect blocks: blks[n..].
 		full = size / info->blk_size;
 		i = 0;
 		while (i < full)
@@ -2085,56 +2843,56 @@ Bool Ext2InodeDataWrite(CDrive *drive, I64 ino, CExt2Inode *inode, U8 *buf, I64 
 			Ext2BlkWrite(drive, tmp, blks[full], 1);
 			Free(tmp);
 		}
-		for (i = 0; i < n && i < EXT2_NDIR_BLOCKS; i++)
-			inode->i_block[i] = blks[i];
-		data = blks + EXT2_NDIR_BLOCKS;
-		rem = n - EXT2_NDIR_BLOCKS;
-		if (rem > 0)
-		{
-			cnt = MinI64(rem, per);
-			inode->i_block[EXT2_IND_BLOCK] = Ext2IndBuild(drive, 0, data, cnt, blks + n, &mi);
-			data += cnt;
-			rem -= cnt;
-		}
-		if (rem > 0)
-		{
-			cnt = MinI64(rem, per * per);
-			inode->i_block[EXT2_DIND_BLOCK] = Ext2IndBuild(drive, 1, data, cnt, blks + n, &mi);
-			data += cnt;
-			rem -= cnt;
-		}
-		if (rem > 0)
-			inode->i_block[EXT2_TIND_BLOCK] = Ext2IndBuild(drive, 2, data, rem, blks + n, &mi);
+		if (info->extents)
+			meta = Ext4ExtentBuild(drive, ino, inode, blks, n);
+		else
+			Ext2IndTreeBuild(drive, inode, blks, n);
 		Free(blks);
 	}
 	inode->i_size = size & 0xFFFFFFFF;
 	if (inode->i_mode & EXT2_S_IFMT == EXT2_S_IFREG)
 		inode->i_size_high = size >> 32;
 	inode->i_blocks = (n + meta) * info->sects_per_blk;
-	if (inode->i_file_acl)
+	if (Ext2InodeAcl(info, inode))
 		inode->i_blocks += info->sects_per_blk;
 
 	return TRUE;
+}
+
+I64 Ext2XattrCsum(CExt2Info *info, I64 blk, U32 *buf)
+{//Checksum of an extended attribute block. It counts as zero in itself.
+	I64 res;
+	U32 old = buf[4];
+
+	buf[4] = 0;
+	res = Ext2Crc(info, Ext2Crc(info, info->seed, &blk, sizeof(I64)), buf, info->blk_size);
+	buf[4] = old;
+
+	return res;
 }
 
 U0 Ext2XattrRelease(CDrive *drive, I64 blk)
 {//Drop one reference to an extended attribute block, freeing it at zero.
 	CExt2Info	*info = Ext2Info(drive);
 	U32			*buf = MAlloc(info->blk_size);
-	I64			 b[1];
 
-	if (Ext2BlkRead(drive, buf, blk, 1) && buf[0] == EXT2_XATTR_MAGIC)
+	if (Ext2BlkRead(drive, buf, blk, 1) && buf[0] == EXT2_XATTR_MAGIC &&
+			(!info->csum || Ext2XattrCsum(info, blk, buf) == buf[4]))
 	{
 		if (buf[1] > 1)
 		{
 			buf[1]--;
+			if (info->csum)
+				buf[4] = Ext2XattrCsum(info, blk, buf);
 			Ext2BlkWrite(drive, buf, blk, 1);
 		}
 		else
-		{
-			b[0] = blk;
-			Ext2BlksFree(drive, b, 1);
-		}
+			Ext2RunFree(drive, blk, 1);
+	}
+	else if (info->ext4)
+	{
+		Free(buf);
+		throw('Ext2');
 	}
 	Free(buf);
 }
@@ -2145,11 +2903,16 @@ U0 Ext2InodeRelease(CDrive *drive, I64 ino, CExt2Inode *inode)
 	Bool			is_dir = inode->i_mode & EXT2_S_IFMT == EXT2_S_IFDIR;
 
 	MemSet(&l, 0, sizeof(CExt2BlkList));
-	Ext2InodeBlksCollect(drive, inode, &l);
-	Ext2BlksFree(drive, l.b, l.n);
-	Free(l.b);
-	if (inode->i_file_acl)
-		Ext2XattrRelease(drive, inode->i_file_acl);
+	Ext2InodeBlksCollect(drive, ino, inode, &l);
+	Ext2ListFree(drive, &l);
+	if (Ext2InodeAcl(Ext2Info(drive), inode))
+		Ext2XattrRelease(drive, Ext2InodeAcl(Ext2Info(drive), inode));
+	if (Ext2Info(drive)->ext4)
+	{
+		inode->i_flags			&= ~(EXT4_EXTENTS_FL | EXT4_HUGE_FILE_FL);
+		inode->i_blocks_hi		= 0;
+		inode->i_file_acl_hi	= 0;
+	}
 	inode->i_links_count	= 0;
 	inode->i_dtime			= Ext2Now;
 	inode->i_size			= 0;
@@ -2173,86 +2936,694 @@ U0 Ext2DirRecFill(CDrive *drive, CExt2DirEntry *de, U8 *name, I64 len, I64 ino, 
 }
 
 U0 Ext2DirTouch(CDrive *drive, I64 dir_ino, CExt2Inode *dinode)
-{//After changing a directory's records: drop the hash index flag, set times, write the inode.
-	dinode->i_flags &= ~EXT2_INDEX_FL;
+{//After changing a directory's records: set times, write the inode.
 	dinode->i_mtime = Ext2Now;
 	dinode->i_ctime = dinode->i_mtime;
 	Ext2InodeWrite(drive, dir_ino, dinode);
 }
 
+I64 Ext2DirRoom(CExt2Info *info)
+{//Bytes for entries in a directory block.
+	if (info->csum)
+		return info->blk_size - sizeof(CExt4DirTail);
+	return info->blk_size;
+}
+
+Bool Ext2DirBlkCsum(CExt2Info *info, I64 seed, U8 *blk, Bool set=FALSE)
+{//Check, or set, the tail with the checksum of a directory block.
+	CExt4DirTail	*tail = blk + info->blk_size - sizeof(CExt4DirTail);
+	I64				 crc = Ext2Crc(info, seed, blk, info->blk_size - sizeof(CExt4DirTail));
+
+	if (!set)
+		return tail->det_checksum == crc;
+	MemSet(tail, 0, sizeof(CExt4DirTail));
+	tail->rec_len		= sizeof(CExt4DirTail);
+	tail->file_type		= EXT4_FT_DIR_CSUM;
+	tail->det_checksum	= crc;
+
+	return TRUE;
+}
+
+//------------------------------------------------------------------------------------------------
+//The hash index of a directory is a tree with its root in block 0.  Its entries say from which hash on the names are
+//in a block, so that Linux only has to search one.  If that is full here, all blocks are made anew.
+
+#define EXT2_DX_ROOT_OFF	32 //Entries in the root follow ".", "..", and CExt2DxRootInfo.
+#define EXT2_DX_NODE_OFF	8
+
+#define EXT2_HASH_LEGACY	0
+#define EXT2_HASH_HALF_MD4	1
+#define EXT2_HASH_TEA		2
+
+class CExt2DxRootInfo
+{
+	U32 reserved_zero;
+	U8	hash_version,
+		info_length,
+		indirect_levels,
+		unused_flags;
+};
+
+class CExt2DxEntry
+{
+	U32 hash, //In the first entry of a block it is implied, and the place is used for CExt2DxCount.
+		block;
+};
+
+class CExt2DxCount
+{
+	U16 limit,
+		count;
+};
+
+class CExt2DxName //While making an index
+{
+	I64 hash,
+		minor;
+	CExt2DirEntry *de;
+};
+
+#define EXT2_DIR_BLK_NAMES	1
+#define EXT2_DIR_BLK_INDEX	2
+
+class CExt2Dir //A directory that gets changed.
+{
+	CDrive		*drive;
+	I64			 ino,
+				 size,
+				 seed;		//For checksums
+	CExt2Inode	 inode;
+	U8			*buf,
+				*kind,		//EXT2_DIR_BLK_... of each block
+				*changed;	//Blocks that must be written
+	Bool		 indexed;
+};
+
+U0 Ext2HashStr2Buf(U8 *str, I64 len, I64 *buf, I64 num, Bool is_signed)
+{//Pack a piece of a name into num 32-bit numbers.
+	I64 pad = (len & 0xFF) * 0x01010101, val = pad, i, ch;
+
+	for (i = 0; i < num; i++)
+		buf[i] = pad;
+	len = MinI64(len, num * 4);
+	for (i = 0; i < len; i++)
+	{
+		ch = str[i];
+		if (is_signed && ch >= 0x80)
+			ch -= 0x100;
+		val = (ch + val << 8) & 0xFFFFFFFF;
+		buf[i / 4] = val;
+		if (i & 3 == 3)
+			val = pad;
+	}
+}
+
+U0 Ext2HashMD4Round(I64 *v, I64 a, I64 f, I64 x, I64 shift)
+{//v[a] changes, f is the round's function of the other three.
+	I64 t = (v[a] + f + x) & 0xFFFFFFFF;
+
+	v[a] = (t << shift | t >> (32 - shift)) & 0xFFFFFFFF;
+}
+
+U0 Ext2HashHalfMD4(I64 *buf, I64 *in)
+{
+	I64 v[4], i, a, b, c, d;
+	U8	*in2 = "\x01\x03\x05\x07\x00\x02\x04\x06", *in3 = "\x03\x07\x02\x06\x01\x05\x00\x04",
+		*shifts = "\x03\x07\x0B\x13\x03\x05\x09\x0D\x03\x09\x0B\x0F";
+
+	MemCopy(v, buf, sizeof(I64) * 4);
+	for (i = 0; i < 24; i++)
+	{
+		a = -i & 3;
+		b = v[(a + 1) & 3];
+		c = v[(a + 2) & 3];
+		d = v[(a + 3) & 3];
+		if (i < 8)
+			Ext2HashMD4Round(v, a, d ^ b & (c ^ d), in[i], shifts[i & 3]);
+		else if (i < 16)
+			Ext2HashMD4Round(v, a, b & c + (b ^ c) & d, in[in2[i - 8]] + 0x5A827999, shifts[4 + i & 3]);
+		else
+			Ext2HashMD4Round(v, a, b ^ c ^ d, in[in3[i - 16]] + 0x6ED9EBA1, shifts[8 + i & 3]);
+	}
+	for (i = 0; i < 4; i++)
+		buf[i] = (buf[i] + v[i]) & 0xFFFFFFFF;
+}
+
+U0 Ext2HashTEA(I64 *buf, I64 *in)
+{
+	I64 sum = 0, b0 = buf[0], b1 = buf[1], i;
+
+	for (i = 0; i < 16; i++)
+	{
+		sum = (sum + 0x9E3779B9) & 0xFFFFFFFF;
+		b0 = (b0 + (b1 << 4 + in[0]) ^ (b1 + sum) ^ (b1 >> 5 + in[1])) & 0xFFFFFFFF; //^ binds tighter than +.
+		b1 = (b1 + (b0 << 4 + in[2]) ^ (b0 + sum) ^ (b0 >> 5 + in[3])) & 0xFFFFFFFF;
+	}
+	buf[0] = (buf[0] + b0) & 0xFFFFFFFF;
+	buf[1] = (buf[1] + b1) & 0xFFFFFFFF;
+}
+
+I64 Ext2NameHash(CExt2Info *info, I64 version, U8 *name, I64 len, I64 *_minor=NULL)
+{//Hash of a name in a directory index. The lowest bit is always 0.
+	I64	 buf[4], in[8], i, res, minor = 0, h0, h1, ch;
+	Bool is_signed = !(info->sb.s_flags & EXT2_FLAGS_UNSIGNED_HASH);
+
+	if (version == EXT2_HASH_LEGACY)
+	{
+		h0 = 0x12A3FE2D;
+		h1 = 0x37ABE8F9;
+		for (i = 0; i < len; i++)
+		{
+			ch = name[i];
+			if (is_signed && ch >= 0x80)
+				ch -= 0x100;
+			res = (h1 + h0 ^ ch * 7152373 & 0xFFFFFFFF) & 0xFFFFFFFF;
+			if (res & 0x80000000)
+				res = (res - 0x7FFFFFFF) & 0xFFFFFFFF;
+			h1 = h0;
+			h0 = res;
+		}
+		res = h0 << 1 & 0xFFFFFFFF;
+	}
+	else
+	{
+		for (i = 0; i < 4 && !info->sb.s_hash_seed[i]; i++);
+		if (i < 4)
+			for (i = 0; i < 4; i++)
+				buf[i] = info->sb.s_hash_seed[i];
+		else
+		{
+			buf[0] = 0x67452301;
+			buf[1] = 0xEFCDAB89;
+			buf[2] = 0x98BADCFE;
+			buf[3] = 0x10325476;
+		}
+		if (version == EXT2_HASH_TEA)
+		{
+			for (i = 0; i < len; i += 16)
+			{
+				Ext2HashStr2Buf(name + i, len - i, in, 4, is_signed);
+				Ext2HashTEA(buf, in);
+			}
+			res = buf[0];
+			minor = buf[1];
+		}
+		else
+		{
+			for (i = 0; i < len; i += 32)
+			{
+				Ext2HashStr2Buf(name + i, len - i, in, 8, is_signed);
+				Ext2HashHalfMD4(buf, in);
+			}
+			res = buf[1];
+			minor = buf[2];
+		}
+	}
+	res &= ~1;
+	if (res == 0xFFFFFFFE) //Means "end" in Linux.
+		res = 0xFFFFFFFC;
+	if (_minor)
+		*_minor = minor;
+
+	return res;
+}
+
+I64 Ext2DxLimit(CExt2Info *info, I64 off)
+{//How many entries fit in a block of the index, where they start at off.
+	I64 room = info->blk_size - off;
+
+	if (info->csum)
+		room -= sizeof(U32) * 2;
+	return room / sizeof(CExt2DxEntry);
+}
+
+Bool Ext2DxCsum(CExt2Info *info, I64 seed, U8 *blk, I64 off, Bool set=FALSE)
+{//Check, or set, the checksum of a block of the index: 8 bytes after the room for entries, the second half is the checksum.
+	CExt2DxCount	*cnt = blk + off;
+	U32				*tail = blk + off + cnt->limit * sizeof(CExt2DxEntry), old = tail[1];
+	I64				 crc;
+
+	tail[1] = 0;
+	crc = Ext2Crc(info, seed, blk, off + cnt->count * sizeof(CExt2DxEntry));
+	crc = Ext2Crc(info, crc, tail, sizeof(U32) * 2);
+	if (set)
+		tail[1] = crc;
+	else
+		tail[1] = old;
+
+	return crc == old;
+}
+
+Bool Ext2DxBlkCheck(CExt2Dir *d, I64 blk, I64 levels)
+{//Check a block of the index and all below it, and set their d->kind. FALSE if it can't be used.
+	CExt2Info		*info = Ext2Info(d->drive);
+	U8				*b = d->buf + blk * info->blk_size;
+	CExt2DirEntry	*de = b;
+	CExt2DxCount	*cnt;
+	CExt2DxEntry	*e;
+	I64				 off = EXT2_DX_NODE_OFF, i;
+
+	if (!blk)
+		off = EXT2_DX_ROOT_OFF;
+	else if (de->inode || de->rec_len != info->blk_size)
+		return FALSE;
+	cnt = b + off;
+	e = b + off;
+	if (cnt->limit != Ext2DxLimit(info, off) || !(1 <= cnt->count <= cnt->limit))
+		return FALSE;
+	if (info->csum && !Ext2DxCsum(info, d->seed, b, off))
+	{
+		PrintErr("Damaged directory index: wrong checksum.\n");
+		throw('Ext2');
+	}
+	d->kind[blk] = EXT2_DIR_BLK_INDEX;
+	for (i = 0; i < cnt->count; i++)
+	{
+		if (!(0 < e[i].block < d->size / info->blk_size) || d->kind[e[i].block] || i > 1 && e[i].hash < e[i - 1].hash)
+			return FALSE;
+		if (levels)
+		{
+			if (!Ext2DxBlkCheck(d, e[i].block, levels - 1))
+				return FALSE;
+		}
+		else
+			d->kind[e[i].block] = EXT2_DIR_BLK_NAMES;
+	}
+
+	return TRUE;
+}
+
+I64 Ext2DxLevelsMax(CExt2Info *info)
+{
+	if (info->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_LARGEDIR)
+		return 2;
+	return 1;
+}
+
+Bool Ext2DxCheck(CExt2Dir *d)
+{//Has the directory an index that can be used? Sets d->kind.
+	CExt2Info		*info = Ext2Info(d->drive);
+	CExt2DirEntry	*dot = d->buf, *dotdot = d->buf + 12;
+	CExt2DxRootInfo	*root = d->buf + 24;
+	I64				 i;
+
+	if (d->size < info->blk_size * 2 || dot->rec_len != 12 || dotdot->rec_len != info->blk_size - 12 ||
+			root->reserved_zero || root->info_length != sizeof(CExt2DxRootInfo) || root->unused_flags & 1 ||
+			root->hash_version > EXT2_HASH_TEA || root->indirect_levels > Ext2DxLevelsMax(info) ||
+			!Ext2DxBlkCheck(d, 0, root->indirect_levels))
+		return FALSE;
+	for (i = 0; i < d->size / info->blk_size; i++)
+		if (!d->kind[i])
+			return FALSE;
+
+	return TRUE;
+}
+
+I64 Ext2DxFind(CExt2Dir *d, I64 hash)
+{//Block that names with this hash belong in.
+	CExt2Info		*info = Ext2Info(d->drive);
+	CExt2DxRootInfo	*root = d->buf + 24;
+	CExt2DxCount	*cnt;
+	CExt2DxEntry	*e;
+	I64				 levels = root->indirect_levels, off = EXT2_DX_ROOT_OFF, blk = 0, i;
+
+	while (levels >= 0)
+	{
+		cnt = d->buf + blk * info->blk_size + off;
+		e = cnt;
+		i = cnt->count - 1;
+		while (i && e[i].hash > hash)
+			i--;
+		blk = e[i].block;
+		off = EXT2_DX_NODE_OFF;
+		levels--;
+	}
+
+	return blk;
+}
+
+I64 Ext2DxNameCompare(CExt2DxName *n1, CExt2DxName *n2)
+{
+	if (n1->hash != n2->hash)
+		return n1->hash - n2->hash;
+	return n1->minor - n2->minor;
+}
+
+U0 Ext2DxBlkFill(CExt2Info *info, U8 *b, I64 off, CExt2DxEntry *e, I64 count, I64 seed)
+{//Put entries into a block of the index.
+	CExt2DxCount *cnt = b + off;
+
+	MemCopy(b + off, e, count * sizeof(CExt2DxEntry));
+	cnt->limit = Ext2DxLimit(info, off);
+	cnt->count = count;
+	if (info->csum)
+		Ext2DxCsum(info, seed, b, off, TRUE);
+}
+
+U8 *Ext2DxBuild(CExt2Dir *d, CExt2DirEntry *new_de, I64 *_size)
+{//Make all blocks of the directory anew, with an index and with the entry new_de added. NULL if there are too many names.
+	CExt2Info		*info = Ext2Info(d->drive);
+	CExt2DxRootInfo	*root = d->buf + 24;
+	CExt2DirEntry	*de, *last;
+	CExt2DxName		*names;
+	CExt2DxEntry	*e;
+	I64				 pos, n = 0, i, len, used, room = Ext2DirRoom(info), blks, cnt, levels = 0, version, take, prev_hash,
+					 dotdot = EXT2_ROOT_INO, m;
+	U8				*res = NULL, *b;
+
+	de		= d->buf;
+	last	= d->buf + 12;
+	if (de->rec_len != 12 || Ext2DirNameLen(d->drive, de) != 1 || !last->inode || Ext2DirNameLen(d->drive, last) != 2 ||
+			MemCompare(last(U8 *) + sizeof(CExt2DirEntry), "..", 2))
+		return NULL; //Not the usual start.
+	if (d->indexed)
+		version = root->hash_version;
+	else if ((version = info->sb.s_def_hash_version) > EXT2_HASH_TEA)
+		version = EXT2_HASH_HALF_MD4;
+	names = MAlloc((d->size / 12 + 1) * sizeof(CExt2DxName));
+	for (pos = 0; pos < d->size; pos += de->rec_len)
+	{
+		de = d->buf + pos;
+		if (de->inode)
+		{
+			b = de(U8 *) + sizeof(CExt2DirEntry);
+			len = Ext2DirNameLen(d->drive, de);
+			if (pos == 12)
+				dotdot = de->inode;
+			else if (pos)
+			{
+				names[n].de = de;
+				names[n].hash = Ext2NameHash(info, version, b, len, &names[n].minor);
+				n++;
+			}
+		}
+	}
+	names[n].de = new_de;
+	names[n].hash = Ext2NameHash(info, version, new_de(U8 *) + sizeof(CExt2DirEntry), Ext2DirNameLen(d->drive, new_de),
+			&names[n].minor);
+	n++;
+	QuickSort(names, n, sizeof(CExt2DxName), &Ext2DxNameCompare);
+//Blocks with names, 3/4 full so that there is room for more: first count them.
+	used = 0;
+	cnt = 1;
+	for (i = 0; i < n; i++)
+	{
+		len = (8 + Ext2DirNameLen(d->drive, names[i].de) + 3) & ~3;
+		if (used && used + len > room * 3 / 4)
+		{
+			cnt++;
+			used = 0;
+		}
+		used += len;
+	}
+	blks = 1 + cnt;
+	for (i = cnt; i > Ext2DxLimit(info, EXT2_DX_ROOT_OFF); i = m)
+	{
+		m = (i + Ext2DxLimit(info, EXT2_DX_NODE_OFF) - 1) / Ext2DxLimit(info, EXT2_DX_NODE_OFF);
+		blks += m;
+		levels++;
+	}
+	if (levels <= Ext2DxLevelsMax(info))
+	{
+		res = CAlloc(blks * info->blk_size);
+		e = CAlloc(cnt * sizeof(CExt2DxEntry));
+		cnt = 0;
+		used = room; //Start a block.
+		last = NULL;
+		prev_hash = -1;
+		for (i = 0; i < n; i++)
+		{
+			len = (8 + Ext2DirNameLen(d->drive, names[i].de) + 3) & ~3;
+			if (!cnt || used + len > room * 3 / 4)
+			{
+				if (last)
+					last->rec_len += room - used;
+				b = res + (1 + cnt) * info->blk_size;
+				e[cnt].hash = names[i].hash;
+				if (names[i].hash == prev_hash)
+					e[cnt].hash++; //Lowest bit: the names with this hash begin in the block before.
+				e[cnt].block = 1 + cnt;
+				cnt++;
+				used = 0;
+			}
+			last = b + used;
+			MemCopy(last, names[i].de, 8 + Ext2DirNameLen(d->drive, names[i].de));
+			last->rec_len = len;
+			used += len;
+			prev_hash = names[i].hash;
+		}
+		last->rec_len += room - used;
+		if (info->csum)
+			for (i = 1; i <= cnt; i++)
+				Ext2DirBlkCsum(info, d->seed, res + i * info->blk_size, TRUE);
+//The index, from the bottom up.
+		blks = 1 + cnt;
+		while (cnt > Ext2DxLimit(info, EXT2_DX_ROOT_OFF))
+		{
+			m = 0;
+			for (i = 0; i < cnt; i += take)
+			{
+				take = MinI64(cnt - i, Ext2DxLimit(info, EXT2_DX_NODE_OFF));
+				b = res + blks * info->blk_size;
+				de = b;
+				de->rec_len = info->blk_size;
+				Ext2DxBlkFill(info, b, EXT2_DX_NODE_OFF, &e[i], take, d->seed);
+				e[m].hash = e[i].hash;
+				e[m].block = blks;
+				m++;
+				blks++;
+			}
+			cnt = m;
+		}
+		de = res;
+		de->rec_len = 12;
+		Ext2DirRecFill(d->drive, de, ".", 1, d->ino, EXT2_FT_DIR);
+		de = res + 12;
+		de->rec_len = info->blk_size - 12;
+		Ext2DirRecFill(d->drive, de, "..", 2, dotdot, EXT2_FT_DIR);
+		root = res + 24;
+		root->hash_version		= version;
+		root->info_length		= sizeof(CExt2DxRootInfo);
+		root->indirect_levels	= levels;
+		Ext2DxBlkFill(info, res, EXT2_DX_ROOT_OFF, e, cnt, d->seed);
+		Free(e);
+		*_size = blks * info->blk_size;
+	}
+	Free(names);
+
+	return res;
+}
+
+U0 Ext2DxDrop(CExt2Dir *d)
+{//Do without the index. Its blocks look like one long unused entry, or like one that reaches to the end after "..".
+//With checksums, they need room for that of an ordinary block.
+	CExt2Info		*info = Ext2Info(d->drive);
+	CExt2DirEntry	*de;
+	CExt4DirTail	*tail;
+	I64				 i, pos, last, used;
+	U8				*b;
+
+	d->indexed = FALSE;
+	d->inode.i_flags &= ~EXT2_INDEX_FL;
+	for (i = 0; i < d->size / info->blk_size; i++)
+	{
+		d->kind[i] = EXT2_DIR_BLK_NAMES;
+		b = d->buf + i * info->blk_size;
+		tail = b + info->blk_size - sizeof(CExt4DirTail);
+		if (info->csum && (tail->inode || tail->rec_len != sizeof(CExt4DirTail) || tail->name_len ||
+				tail->file_type != EXT4_FT_DIR_CSUM))
+		{
+			for (pos = 0; pos < info->blk_size; pos += de->rec_len)
+			{
+				de = b + pos;
+				last = pos;
+			}
+			used = 8;
+			if (de->inode)
+				used += (Ext2DirNameLen(d->drive, de) + 3) & ~3;
+			if (last + used > Ext2DirRoom(info))
+				throw('Ext2');
+			de->rec_len = Ext2DirRoom(info) - last;
+			MemSet(b + last + used, 0, info->blk_size - last - used);
+			Ext2DirBlkCsum(info, d->seed, b, TRUE); //Also makes the tail a valid entry.
+			d->changed[i] = TRUE;
+		}
+	}
+}
+
+U0 Ext2DirClose(CExt2Dir *d)
+{
+	Free(d->buf);
+	Free(d->kind);
+	Free(d->changed);
+}
+
+Bool Ext2DirOpen(CDrive *drive, I64 dir_ino, CExt2Dir *d)
+{//Read a directory to change it. FALSE if it is not one, throws if it is damaged.
+	CExt2Info		*info = Ext2Info(drive);
+	CExt2BlkList	 l;
+	CExt2DirEntry	*de;
+	I64				 i, pos;
+	U8				*b;
+
+	MemSet(d, 0, sizeof(CExt2Dir));
+	d->drive = drive;
+	d->ino = dir_ino;
+	if (!Ext2InodeRead(drive, dir_ino, &d->inode) || d->inode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR ||
+			d->inode.i_flags & EXT4_ENCRYPT_FL || !(d->buf = Ext2InodeDataRead(drive, &d->inode, &d->size)))
+		return FALSE;
+	if (d->size % info->blk_size || info->ext4 && d->inode.i_size_high)
+		throw('Ext2');
+	if (info->ext4)
+	{
+		MemSet(&l, 0, sizeof(CExt2BlkList));
+		Ext2InodeBlksCollect(drive, dir_ino, &d->inode, &l); //Throws if the extent tree is damaged.
+		Free(l.r);
+	}
+	if (info->csum)
+		d->seed = Ext2InodeSeed(info, dir_ino, d->inode.i_generation);
+	d->kind		= CAlloc(d->size / info->blk_size + 1);
+	d->changed	= CAlloc(d->size / info->blk_size + 1);
+	for (i = 0; i < d->size / info->blk_size; i++)
+	{//Records never cross a block.
+		b = d->buf + i * info->blk_size;
+		for (pos = 0; pos < info->blk_size; pos += de->rec_len)
+		{
+			de = b + pos;
+			if (pos + 8 > info->blk_size || de->rec_len < 8 || de->rec_len & 3 || pos + de->rec_len > info->blk_size ||
+					de->inode && 8 + Ext2DirNameLen(drive, de) > de->rec_len)
+				throw('Ext2');
+		}
+	}
+	if (d->inode.i_flags & EXT2_INDEX_FL)
+	{
+		if (Ext2DxCheck(d))
+			d->indexed = TRUE;
+		else
+			Ext2DxDrop(d);
+	}
+	if (info->csum)
+		for (i = 0; i < d->size / info->blk_size; i++)
+			if (d->kind[i] != EXT2_DIR_BLK_INDEX && !d->changed[i] &&
+					!Ext2DirBlkCsum(info, d->seed, d->buf + i * info->blk_size))
+			{
+				PrintErr("Damaged directory: wrong checksum.\n");
+				throw('Ext2');
+			}
+
+	return TRUE;
+}
+
+U0 Ext2DirWrite(CExt2Dir *d)
+{//Write the changed blocks of a directory to where they are. Those of the index don't change this way.
+	CExt2Info	*info = Ext2Info(d->drive);
+	CExt2Map	 map;
+	I64			 i, pblk;
+
+	Ext2MapInit(&map);
+	for (i = 0; i < d->size / info->blk_size; i++)
+		if (d->changed[i])
+		{
+			if (info->csum)
+				Ext2DirBlkCsum(info, d->seed, d->buf + i * info->blk_size, TRUE);
+			if (!(pblk = Ext2BlkMap(d->drive, &d->inode, i, &map)))
+				throw('Ext2');
+			Ext2BlkWrite(d->drive, d->buf + i * info->blk_size, pblk, 1);
+		}
+	Ext2MapFree(&map);
+}
+
+I64 Ext2DirRoomFind(CExt2Dir *d, I64 blk, I64 need)
+{//Position of a record in block blk with need free bytes at its end, or -1.
+	CExt2Info		*info = Ext2Info(d->drive);
+	CExt2DirEntry	*de;
+	I64				 pos, used;
+
+	for (pos = 0; pos < Ext2DirRoom(info); pos += de->rec_len)
+	{
+		de = d->buf + blk * info->blk_size + pos;
+		used = 0;
+		if (de->inode)
+			used = (8 + Ext2DirNameLen(d->drive, de) + 3) & ~3;
+		if (de->rec_len - used >= need)
+			return blk * info->blk_size + pos;
+	}
+
+	return -1;
+}
+
 Bool Ext2DirAdd(CDrive *drive, I64 dir_ino, U8 *name, I64 ino, I64 ftype)
 {//Add a record name -> ino to directory dir_ino. FALSE if the disk is full.
 	CExt2Info		*info = Ext2Info(drive);
-	CExt2Inode		 dinode;
+	CExt2Dir		 d;
 	CExt2DirEntry	*de, *de2;
-	CExt2Map		 map;
-	I64				 len = StrLen(name), need, used = 0, pos = 0, dir_size, blk, pblk, found = -1;
-	U8				*dir, *dir2;
-	Bool			 res = FALSE;
+	CExt2DxRootInfo	*root;
+	I64				 len = StrLen(name), need, used, blk, size, found = -1;
+	U8				*new = NULL;
+	Bool			 res;
 	CExt2BlkList	 old;
 
 	MemSet(&old, 0, sizeof(CExt2BlkList));
 	need = (8 + len + 3) & ~3;
-	if (!Ext2InodeRead(drive, dir_ino, &dinode) || dinode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR ||
-			!(dir = Ext2InodeDataRead(drive, &dinode, &dir_size)))
+	if (!Ext2DirOpen(drive, dir_ino, &d))
 		return FALSE;
-	while (pos + 8 <= dir_size)
+	if (d.indexed)
 	{
-		de = dir + pos;
-		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
-		{
-			Free(dir);
-			throw('Ext2');
-		}
+		root = d.buf + 24;
+		found = Ext2DirRoomFind(&d, Ext2DxFind(&d, Ext2NameHash(info, root->hash_version, name, len)), need);
+	}
+	else
+		for (blk = 0; blk < d.size / info->blk_size && found < 0; blk++)
+			found = Ext2DirRoomFind(&d, blk, need);
+	if (found >= 0)
+	{//Use the free space at the end of a record.
+		de = d.buf + found;
+		used = 0;
 		if (de->inode)
 			used = (8 + Ext2DirNameLen(drive, de) + 3) & ~3;
-		else
-			used = 0;
-		if (de->rec_len - used >= need)
-		{
-			found = pos;
-			break;
-		}
-		pos += de->rec_len;
-	}
-	if (found >= 0)
-	{//Use the free space at the end of a record. Records never cross a block.
-		de = dir + found;
 		if (used)
 		{
-			de2 = dir + found + used;
+			de2 = d.buf + found + used;
 			de2->rec_len = de->rec_len - used;
 			de->rec_len = used;
 			de = de2;
 		}
 		Ext2DirRecFill(drive, de, name, len, ino, ftype);
-		blk = found / info->blk_size;
-		Ext2MapInit(&map);
-		pblk = Ext2BlkMap(drive, &dinode, blk, &map);
-		Ext2MapFree(&map);
-		if (!pblk)
-		{
-			Free(dir);
-			throw('Ext2');
-		}
-		Ext2BlkWrite(drive, dir + blk * info->blk_size, pblk, 1);
+		d.changed[found / info->blk_size] = TRUE;
+		Ext2DirWrite(&d);
 		res = TRUE;
 	}
 	else
-	{//Grow the directory by one block holding just this record.
-		dir2 = CAlloc(dir_size + info->blk_size);
-		MemCopy(dir2, dir, dir_size);
-		de = dir2 + dir_size;
-		de->rec_len = info->blk_size;
-		Ext2DirRecFill(drive, de, name, len, ino, ftype);
-		res = Ext2InodeDataWrite(drive, dir_ino, &dinode, dir2, dir_size + info->blk_size, &old);
-		Free(dir2);
+	{
+		if (info->sb.s_rev_level != EXT2_GOOD_OLD_REV && info->sb.s_feature_compat & EXT2_FEATURE_COMPAT_DIR_INDEX)
+		{
+			de = CAlloc(need);
+			Ext2DirRecFill(drive, de, name, len, ino, ftype);
+			if (new = Ext2DxBuild(&d, de, &size))
+				d.inode.i_flags |= EXT2_INDEX_FL;
+			Free(de);
+		}
+		if (!new)
+		{//Without an index: one more block, holding just this record.
+			if (d.indexed)
+				Ext2DxDrop(&d);
+			size = d.size + info->blk_size;
+			new = CAlloc(size);
+			MemCopy(new, d.buf, d.size);
+			de = new + d.size;
+			de->rec_len = Ext2DirRoom(info);
+			Ext2DirRecFill(drive, de, name, len, ino, ftype);
+			if (info->csum)
+				for (blk = 0; blk < size / info->blk_size; blk++)
+					Ext2DirBlkCsum(info, d.seed, new + blk * info->blk_size, TRUE);
+		}
+		res = Ext2InodeDataWrite(drive, dir_ino, &d.inode, new, size, &old);
+		Free(new);
 	}
-	Free(dir);
 	if (res)
-		Ext2DirTouch(drive, dir_ino, &dinode);
-	Ext2BlksFree(drive, old.b, old.n); //Old directory blocks, now that the inode points elsewhere.
-	Free(old.b);
+		Ext2DirTouch(drive, dir_ino, &d.inode);
+	Ext2DirClose(&d);
+	Ext2ListFree(drive, &old); //Old directory blocks, now that the inode points elsewhere.
 
 	return res;
 }
@@ -2260,46 +3631,34 @@ Bool Ext2DirAdd(CDrive *drive, I64 dir_ino, U8 *name, I64 ino, I64 ftype)
 I64 Ext2DirRemove(CDrive *drive, I64 dir_ino, U8 *name)
 {//Remove name's record from directory dir_ino. Returns its inode number, 0 if not found.
 	CExt2Info		*info = Ext2Info(drive);
-	CExt2Inode		 dinode;
-	CExt2DirEntry	*de, *prev_de;
-	CExt2Map		 map;
-	I64				 len = StrLen(name), pos = 0, prev = -1, dir_size, blk, pblk, res = 0;
-	U8				*dir;
+	CExt2Dir		 d;
+	CExt2DirEntry	*de, *prev;
+	I64				 len = StrLen(name), pos, res = 0;
 
-	if (!Ext2InodeRead(drive, dir_ino, &dinode) || dinode.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR ||
-			!(dir = Ext2InodeDataRead(drive, &dinode, &dir_size)))
+	if (!Ext2DirOpen(drive, dir_ino, &d))
 		return 0;
-	while (pos + 8 <= dir_size)
+	for (pos = 0; pos < d.size && !res; pos += de->rec_len)
 	{
 		if (!(pos % info->blk_size))
-			prev = -1;
-		de = dir + pos;
-		if (de->rec_len < 8 || pos + de->rec_len > dir_size)
-			break;
+			prev = NULL;
+		de = d.buf + pos;
 		if (de->inode && Ext2DirNameLen(drive, de) == len && !MemCompare(de(U8 *) + sizeof(CExt2DirEntry), name, len))
 		{
 			res = de->inode;
-			if (prev >= 0)
-			{//Merge into the previous record.
-				prev_de = dir + prev;
-				prev_de->rec_len += de->rec_len;
-			}
+			if (prev) //Merge into the previous record.
+				prev->rec_len += de->rec_len;
 			else //First record of a block: mark unused.
 				de->inode = 0;
-			blk = pos / info->blk_size;
-			Ext2MapInit(&map);
-			pblk = Ext2BlkMap(drive, &dinode, blk, &map);
-			Ext2MapFree(&map);
-			if (pblk)
-				Ext2BlkWrite(drive, dir + blk * info->blk_size, pblk, 1);
-			break;
+			d.changed[pos / info->blk_size] = TRUE;
 		}
-		prev = pos;
-		pos += de->rec_len;
+		prev = de;
 	}
-	Free(dir);
 	if (res)
-		Ext2DirTouch(drive, dir_ino, &dinode);
+	{
+		Ext2DirWrite(&d);
+		Ext2DirTouch(drive, dir_ino, &d.inode);
+	}
+	Ext2DirClose(&d);
 
 	return res;
 }
@@ -2328,7 +3687,7 @@ Bool Ext2Writable(CDrive *drive)
 	if (drive->fs_type != FSt_EXT2)
 		PrintErr("Not ext2 Drive\n");
 	else if (Ext2Info(drive)->read_only)
-		PrintErr("File System Not Writable (ext2 features or journal)\n");
+		PrintErr("File System Not Writable (not clean, or features that can only be read)\n");
 	else
 		return TRUE;
 	return FALSE;
@@ -2387,8 +3746,7 @@ I64 Ext2FileWriteIno(CDrive *drive, I64 dir_ino, U8 *name, U8 *buf, I64 size, CD
 	inode.i_ctime = Ext2Now;
 	inode.i_atime = inode.i_ctime;
 	Ext2InodeWrite(drive, ino, &inode, is_new);
-	Ext2BlksFree(drive, old.b, old.n); //Old data, now that the inode points to the new blocks.
-	Free(old.b);
+	Ext2ListFree(drive, &old); //Old data, now that the inode points to the new blocks.
 	if (is_new && !Ext2DirAdd(drive, dir_ino, name, ino, EXT2_FT_REG_FILE))
 	{
 		Ext2InodeRelease(drive, ino, &inode);
@@ -2404,7 +3762,7 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 	CExt2DirEntry	*d;
 	I64				 ino;
 	U8				*buf;
-	Bool			 ok;
+	Bool			 ok, dir_nlink;
 
 	if (!dir_ino)
 		return 0;
@@ -2415,6 +3773,12 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 	}
 	if (!Ext2InodeRead(drive, dir_ino, &parent) || parent.i_mode & EXT2_S_IFMT != EXT2_S_IFDIR)
 		return 0;
+	dir_nlink = ToBool(info->ext4 && info->sb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_DIR_NLINK);
+	if (parent.i_links_count >= EXT2_DIR_LINKS_MAX && !dir_nlink)
+	{
+		PrintErr("Too many directories in one.\n");
+		return 0;
+	}
 	if (!(ino = Ext2InodeAlloc(drive, (dir_ino - 1) / info->sb.s_inodes_per_group, TRUE)))
 	{
 		PrintErr("Disk Full (no free inodes)\n");
@@ -2431,8 +3795,10 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 	d->rec_len = 12;
 	Ext2DirRecFill(drive, d, ".", 1, ino, EXT2_FT_DIR);
 	d = buf + 12;
-	d->rec_len = info->blk_size - 12;
+	d->rec_len = Ext2DirRoom(info) - 12;
 	Ext2DirRecFill(drive, d, "..", 2, dir_ino, EXT2_FT_DIR);
+	if (info->csum)
+		Ext2DirBlkCsum(info, Ext2InodeSeed(info, ino, 0), buf, TRUE);
 	ok = Ext2InodeDataWrite(drive, ino, &inode, buf, info->blk_size);
 	Free(buf);
 	if (!ok)
@@ -2447,7 +3813,10 @@ I64 Ext2MkDirIno(CDrive *drive, I64 dir_ino, U8 *name)
 		return 0;
 	}
 	Ext2InodeRead(drive, dir_ino, &parent); //Ext2DirAdd changed it.
-	parent.i_links_count++; //The new ".." record.
+	if (dir_nlink && (parent.i_links_count == 1 || parent.i_links_count >= EXT4_LINKS_MAX))
+		parent.i_links_count = 1; //Not counted any more.
+	else
+		parent.i_links_count++; //The new ".." record.
 	Ext2InodeWrite(drive, dir_ino, &parent);
 
 	return ino;
@@ -2745,28 +4114,6 @@ Bool Ext2DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_chai
 //------------------------------------------------------------------------------------------------
 //Format, check, free space.
 
-Bool Ext2GroupHasSuper(I64 g)
-{//sparse_super: superblock and descriptor backups only in groups 0, 1 and powers of 3, 5 and 7.
-	I64 p;
-
-	if (g <= 1)
-		return TRUE;
-	p = 3;
-	while (p < g)
-		p *= 3;
-	if (p == g)
-		return TRUE;
-	p = 5;
-	while (p < g)
-		p *= 5;
-	if (p == g)
-		return TRUE;
-	p = 7;
-	while (p < g)
-		p *= 7;
-	return p == g;
-}
-
 I64 Ext2GroupMeta(I64 g, I64 gdt_blks, I64 itb)
 {//Blocks at the start of group g used by superblock + descriptors (if any), 2 bitmaps, inode table.
 	I64 res = 2 + itb;
@@ -2998,9 +4345,7 @@ I64 Ext2UnusedDriveSpace(U8 drv_let=0)
 	if (drive->fs_type != FSt_EXT2)
 		return 0;
 	info = Ext2Info(drive);
-	if (info->desc_size >= sizeof(CExt4GroupDesc))
-		return (info->sb.s_free_blocks_count | info->sb.s_free_blocks_count_hi << 32) * info->blk_size;
-	return info->sb.s_free_blocks_count * info->blk_size;
+	return Ext2FreeBlks(info) * info->blk_size;
 }
 
 U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks)
@@ -3008,8 +4353,7 @@ U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks)
 //s_first_data_block, a set bit is a used block. *_blks gets the number of blocks. NULL if not ext2.
 	CDrive		*drive = Letter2Drive(drv_let);
 	CExt2Info	*info;
-	CExt2GroupDesc *gd;
-	I64			 g, i, bytes, meta;
+	I64			 g, bytes;
 	U8			*res;
 	Bool		 unlock;
 
@@ -3026,21 +4370,7 @@ U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks)
 	{
 		unlock = DriveLock(drive);
 		for (g = 0; g < info->groups; g++)
-		{
-			gd = Ext2Group(info, g);
-			if (info->grp_flags && gd->bg_flags & EXT4_BG_BLOCK_UNINIT)
-			{//Nothing allocated: only a superblock and descriptor backup, if the group has one.
-				MemSet(res + g * bytes, 0, bytes);
-				if (Ext2GroupHasSuper(g))
-				{
-					meta = MinI64(1 + info->gdt_blks + info->sb.s_reserved_gdt_blocks, info->sb.s_blocks_per_group);
-					for (i = 0; i < meta; i++)
-						Bts(res + g * bytes, i);
-				}
-			}
-			else
-				MemCopy(res + g * bytes, Ext2BmpGet(drive, Ext2GroupBlkBmp(info, g)), bytes);
-		}
+			MemCopy(res + g * bytes, Ext2BmpGet(drive, g), bytes);
 		*_blks = info->blocks - info->sb.s_first_data_block;
 		if (unlock)
 			DriveUnlock(drive);
@@ -3054,6 +4384,26 @@ U8 *Ext2BlkBmpRead(U8 drv_let, I64 *_blks)
 	return res;
 }
 
+I64 Ext2BmpZeros(U8 *bmp, I64 num)
+{//Number of clear bits among the first num.
+	I64 i = 0, res = 0;
+
+	while (i < num)
+		if (!(i & 7) && i + 8 <= num && !bmp[i >> 3])
+		{
+			res += 8;
+			i += 8;
+		}
+		else
+		{
+			if (!Bt(bmp, i))
+				res++;
+			i++;
+		}
+
+	return res;
+}
+
 I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE)
 {//Compare bitmaps with the free counts in the group descriptors and superblock, and check that
 //each group's bitmaps and inode table are marked used. fix corrects the counts.
@@ -3061,9 +4411,10 @@ I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE)
 	CDrive			*drive = Letter2Drive(drv_let);
 	CExt2Info		*info;
 	CExt2SuperBlk	*sb;
+	CExt2GroupDesc	*gd;
 	I64				 g, i, base, num, fb, fi, tot_b = 0, tot_i = 0, errs = 0, b;
 	U8				*bmp;
-	Bool			 unlock;
+	Bool			 unlock, blk_ok, ino_ok, csums_ok = TRUE;
 
 	if (drive->fs_type != FSt_EXT2)
 	{
@@ -3071,76 +4422,92 @@ I64 Ext2CheckDisk(U8 drv_let, Bool fix=FALSE)
 		return 0;
 	}
 	info = Ext2Info(drive);
-	if (info->ext4)
-	{
-		"Not checked: use e2fsck in Linux for ext4.\n";
-		return 0;
-	}
 	sb = &info->sb;
+	bmp = info->bmp;
 	try
 	{
 		unlock = DriveLock(drive);
 		for (g = 0; g < info->groups; g++)
 		{
-			base	= sb->s_first_data_block + g * sb->s_blocks_per_group;
-			num		= MinI64(sb->s_blocks_per_group, sb->s_blocks_count - base);
-			bmp		= Ext2BmpGet(drive, info->gdt[g].bg_block_bitmap);
-			fb = 0;
-			for (i = 0; i < num; i++)
-				if (!Bt(bmp, i))
-					fb++;
-			for (i = -2; i < info->sb.s_inodes_per_group * info->inode_size / info->blk_size; i++)
+			gd		= Ext2Group(info, g);
+			base	= Ext2GroupFirst(info, g);
+			num		= Ext2GroupBlks(info, g);
+			blk_ok	= Ext2BmpLoad(drive, g, FALSE);
+			fb		= Ext2BmpZeros(bmp, num);
+			for (i = -2; i < sb->s_inodes_per_group * info->inode_size / info->blk_size; i++)
 			{//Block bitmap, inode bitmap (i = -2, -1), then inode table blocks.
 				if (i == -2)
-					b = info->gdt[g].bg_block_bitmap;
+					b = Ext2GroupBlkBmp(info, g);
 				else if (i == -1)
-					b = info->gdt[g].bg_inode_bitmap;
+					b = Ext2GroupInoBmp(info, g);
 				else
-					b = info->gdt[g].bg_inode_table + i;
-				if (!(base <= b < base + num) || !Bt(bmp, b - base))
+					b = Ext2GroupInoTable(info, g) + i;
+				if (!(base <= b < base + num))
+				{
+					if (!(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_FLEX_BG)) //They can be in another group.
+					{
+						"Group %d: metadata block %d not in the group\n", g, b;
+						errs++;
+					}
+				}
+				else if (!Bt(bmp, b - base))
 				{
 					"Group %d: metadata block %d not marked used\n", g, b;
 					errs++;
 				}
 			}
-			if (fb != info->gdt[g].bg_free_blocks_count)
+			if (fb != gd->bg_free_blocks_count)
 			{
-				"Group %d: %d free blocks, descriptor says %d\n", g, fb, info->gdt[g].bg_free_blocks_count;
+				"Group %d: %d free blocks, descriptor says %d\n", g, fb, gd->bg_free_blocks_count;
 				errs++;
-				if (fix)
-					info->gdt[g].bg_free_blocks_count = fb;
+				if (fix && !info->read_only)
+				{
+					gd->bg_free_blocks_count = fb;
+					Ext2GroupDirty(info, g);
+				}
 			}
-			bmp = Ext2BmpGet(drive, info->gdt[g].bg_inode_bitmap);
-			fi = 0;
-			for (i = 0; i < sb->s_inodes_per_group; i++)
-				if (!Bt(bmp, i))
-					fi++;
-			if (fi != info->gdt[g].bg_free_inodes_count)
+			ino_ok	= Ext2BmpLoad(drive, g, TRUE);
+			fi		= Ext2BmpZeros(bmp, sb->s_inodes_per_group);
+			if (fi != gd->bg_free_inodes_count)
 			{
-				"Group %d: %d free inodes, descriptor says %d\n", g, fi, info->gdt[g].bg_free_inodes_count;
+				"Group %d: %d free inodes, descriptor says %d\n", g, fi, gd->bg_free_inodes_count;
 				errs++;
-				if (fix)
-					info->gdt[g].bg_free_inodes_count = fi;
+				if (fix && !info->read_only)
+				{
+					gd->bg_free_inodes_count = fi;
+					Ext2GroupDirty(info, g);
+				}
+			}
+			if (!blk_ok || !ino_ok)
+			{
+				"Group %d: a bitmap has a wrong checksum\n", g;
+				errs++;
+				csums_ok = FALSE;
 			}
 			tot_b += fb;
 			tot_i += fi;
 		}
-		if (tot_b != sb->s_free_blocks_count)
+		if (tot_b != Ext2FreeBlks(info))
 		{
-			"Superblock: %d free blocks, bitmaps say %d\n", sb->s_free_blocks_count, tot_b;
+			"Superblock: %d free blocks, bitmaps say %d\n", Ext2FreeBlks(info), tot_b;
 			errs++;
-			if (fix)
-				sb->s_free_blocks_count = tot_b;
+			if (fix && !info->read_only)
+				Ext2FreeBlksAdd(info, tot_b - Ext2FreeBlks(info));
 		}
 		if (tot_i != sb->s_free_inodes_count)
 		{
 			"Superblock: %d free inodes, bitmaps say %d\n", sb->s_free_inodes_count, tot_i;
 			errs++;
-			if (fix)
+			if (fix && !info->read_only)
 				sb->s_free_inodes_count = tot_i;
 		}
 		if (fix && errs && !info->read_only)
-			Ext2MetaFlush(drive);
+		{
+			if (csums_ok)
+				Ext2MetaFlush(drive);
+			else
+				Ext2OpAbort(drive); //The counts are from damaged bitmaps: write nothing.
+		}
 		if (unlock)
 			DriveUnlock(drive);
 	}
