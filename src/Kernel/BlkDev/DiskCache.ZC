@@ -42,8 +42,8 @@ U0 DiskCacheInit(I64 size_in_U8s)
 }
 
 I64 DiskCacheHash(I64 blk)
-{
-	I64 i = blk & (DISK_CACHE_HASH_SIZE - 1);
+{//Multiplying spreads blocks that are a power of 2 apart. Otherwise they all share one chain.
+	I64 i = (blk * 0x9E3779B97F4A7C15) >> 40 & (DISK_CACHE_HASH_SIZE - 1);
 
 	return blkdev.cache_hash_table(U8 *) + i << 4 - offset(CCacheBlk.next_hash);
 }
