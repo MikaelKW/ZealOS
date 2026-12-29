@@ -1,6 +1,8 @@
-/*LSI SAS2 disk controllers: SAS 9200, 9210, 9211, 9207 and others with a SAS2008, SAS2308 or
-similar chip. They speak "MPT 2.0": The chip has its own firmware, which finds the disks.
-We send it messages (a request frame for each SCSI command) and get the answers in a queue.
+/*LSI SAS2 and SAS3 disk controllers: SAS 9200, 9210, 9211, 9207, 9300, 9305 and others with a
+SAS2008, SAS2308, SAS3008 or similar chip. They speak "MPT 2.0", SAS3 "MPT 2.5" or "2.6": The chip
+has its own firmware, which finds the disks. We send it messages (a request frame for each SCSI
+command) and get the answers in a queue. With SAS3, only disk commands are different: they tell in
+another way where the data is.
 
 One command at a time, without interrupts. SATA disks on the controller take SCSI commands
 as well, the firmware translates them.
@@ -253,16 +255,19 @@ Bool SASIsMissing(I64 handle)
 
 	if (!SASConfigPageRead(SAS_PAGE_DEVICE, 0, SAS_PAGE_ADDR_HANDLE | handle, &page, sizeof(CSASDevicePage)))
 		return !(sas_ctrl->flags & SASF_RESET_NEEDED);
-	if (page.access_status == SAS_DEV_WAITS)
-		return TRUE;
 	if (SASConfigPageRead(SAS_PAGE_UNIT, 0, 0, NULL, 0) && page.phy < unit->phys_num)
 	{
 		phy = &unit->phys[page.phy];
-		if (phy->ctrl_handle == page.parent && phy->dev_handle != handle)
-			return TRUE; //It was connected directly to the controller.
+		if (phy->ctrl_handle == page.parent)
+		{//It was connected directly to the controller.
+			if (phy->dev_handle != handle)
+				return TRUE;
+			//SAS3: A SATA disk that was just connected also waits, until its first command.
+			return page.access_status == SAS_DEV_WAITS && phy->link_rate & 0xF < SAS_LINK_RATE_MIN;
+		}
 	}
 
-	return FALSE;
+	return page.access_status == SAS_DEV_WAITS && !(sas_ctrl->flags & SASF_SAS3);
 }
 
 Bool SASTargetReset(I64 handle)
@@ -311,6 +316,7 @@ I64 SASCmdOnce(CSASDisk *disk, U8 *cdb, I64 cdb_size, U8 *buf, I64 size, Bool wr
 {//One try of a SCSI command. Returns 0, or a SAS_ERR_ number, or the disk's sense data as 0xKKAAQQ.
 	CSASIOReq	*req   = SASFrame(SAS_REQ_TAG);
 	CSASIOReply	*reply = SASReply(SAS_REQ_TAG);
+	CSASSGE3	*sge3  = &req->sge;
 	U8			*sense = sas_ctrl->sense;
 	I64			 status;
 	F64			 start = tS;
@@ -327,17 +333,25 @@ I64 SASCmdOnce(CSASDisk *disk, U8 *cdb, I64 cdb_size, U8 *buf, I64 size, Bool wr
 	req->data_size	= size;
 	req->cdb_size	= cdb_size;
 	MemCopy(req->cdb, cdb, cdb_size);
-	req->sge.flags_size	= SAS_SGE_FLAGS | size;
-	req->sge.addr		= buf;
 	if (size)
 	{
 		if (write)
-		{
 			req->control = SAS_IO_WRITE;
-			req->sge.flags_size |= SAS_SGEF_TO_CTRL;
-		}
 		else
 			req->control = SAS_IO_READ;
+	}
+	if (sas_ctrl->flags & SASF_SAS3)
+	{
+		sge3->addr	= buf;
+		sge3->size	= size;
+		sge3->flags	= SAS_SGE3_FLAGS;
+	}
+	else
+	{
+		req->sge.flags_size	= SAS_SGE_FLAGS | size;
+		req->sge.addr		= buf;
+		if (size && write)
+			req->sge.flags_size |= SAS_SGEF_TO_CTRL;
 	}
 
 	SASPost(SAS_DESC_SCSI_IO, disk->handle, SAS_REQ_TAG);
@@ -469,6 +483,18 @@ Bool SASStart()
 		return FALSE;
 	}
 
+	MemSet(&init, 0, sizeof(CSASInitReq));
+	if (facts->msg_version & 0xFF >= 5)
+	{
+		sas->flags |= SASF_SAS3;
+		init.msg_version	= facts->msg_version;
+		init.header_version	= 0x3400;
+	}
+	else
+	{
+		init.msg_version	= 0x0200;
+		init.header_version	= 0x1200;
+	}
 	sas->req_size = facts->req_frame_size * 4; //"facts" is overwritten below. The frame of tag 0 can't be used.
 	for (i = 0; i < SAS_TAGS_NUM; i++)
 		sas->results[i] = SAS_REPLY_GOOD; //Nothing to wait for
@@ -479,11 +505,8 @@ Bool SASStart()
 	sas->free_idx = SAS_FREE_QUEUE_DEPTH - 1;
 	sas->post_idx = 0;
 
-	MemSet(&init, 0, sizeof(CSASInitReq));
 	init.who				= SAS_WHO_DRIVER;
 	init.function			= SAS_FUN_IOC_INIT;
-	init.msg_version		= 0x0200;
-	init.header_version		= 0x1200;
 	init.req_frame_size		= facts->req_frame_size;
 	init.post_queue_depth	= SAS_POST_QUEUE_DEPTH;
 	init.free_queue_depth	= SAS_FREE_QUEUE_DEPTH;
@@ -853,7 +876,7 @@ I64 SASInit()
 		id = PCIReadU32(j.u8[2], j.u8[1], j.u8[0], PCIR_VENDOR_ID);
 		if (id & 0xFFFF == PCIV_LSI)
 			switch (id >> 16)
-			{//SAS2004, SAS2008, SAS2108, SAS2116, SAS2208, SAS2308
+			{//SAS2004, SAS2008, SAS2108, SAS2116, SAS2208, SAS2308, SAS3004, SAS3008, SAS3108, SAS3216, SAS3224, SAS3316, SAS3324
 				case 0x64:
 				case 0x65:
 				case 0x6E:
@@ -863,6 +886,8 @@ I64 SASInit()
 				case 0x76:
 				case 0x77:
 				case 0x80...0x87:
+				case 0x90...0x97:
+				case 0xC0...0xC9:
 					bdf = j;
 			}
 	}
