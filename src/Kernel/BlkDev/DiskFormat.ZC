@@ -10,6 +10,8 @@ Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 	switch (bd->type)
 	{
 		case BDT_ATA:
+			if (BlkDevIsGPT(bd))
+				return TRUE; //GPT partitions are recognized by their contents: leave the table alone.
 			offset = 0;
 			ext_base = INVALID_CLUS;
 			while (TRUE)
@@ -89,6 +91,8 @@ U0 Format(I64 drv_let, Bool quick=TRUE, Bool confirm=TRUE, I64 type=FSt_FAT32)
 		PrintErr("Invalid Drive\n");
 		return;
 	}
+	if (BlkDevIsGPT(drive->bd) && !GPTFormatCheck(drive))
+		return;
 	switch (type)
 	{
 		case FSt_FAT32:

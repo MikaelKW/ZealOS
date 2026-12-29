@@ -3470,6 +3470,7 @@ public class CBlkDev
 #define MBR_PT_REDSEA 	0x88
 #define MBR_PT_LINUX	0x83
 #define MBR_PT_SWAP		0x82
+#define MBR_PT_GPT		0xEE //The disk has a GPT, see $LK,"::/Kernel/BlkDev/DiskGPT.ZC"$
 
 class CFreeList
 {

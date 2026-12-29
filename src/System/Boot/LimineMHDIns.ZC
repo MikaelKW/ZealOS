@@ -113,6 +113,13 @@ Bool LimineMHDIns(U8 drv_let)
 	CBlkDev		*bd = Letter2BlkDev(drv_let);
 	CMasterBoot	 old_mbr, *new_mbr;
 
+	if (BlkDevIsGPT(bd))
+	{
+		"\n" ST_ERR_ST "Limine's MBR boot loader would overwrite the partition table of a GPT disk. Boot with UEFI.\n";
+		LimineCFGMake(drv_let);
+		return FALSE;
+	}
+
 	if (limine_size == 0)
 	{
 		"\n" ST_ERR_ST "Limine HDD MBR binary bytes not found. Must first #include it, then recompile this file.\n";
@@ -179,9 +186,9 @@ Bool LimineExt2Ins(U8 boot_let, U8 sys_let, U8 *src_root="::")
 ///Boot/ZealBooter.ELF, /EFI/BOOT/BOOT*.EFI; the install CD has them) to the FAT32 partition
 //boot_let, installs the Limine MBR and writes /Boot/Limine.CONF there.
 	CDrive	*boot_drive = Letter2Drive(boot_let), *sys_drive = Letter2Drive(sys_let);
-	U8		*src, *dst;
+	U8		*src, *dst, *old;
 	I64		 i;
-	Bool	 res = TRUE;
+	Bool	 res = TRUE, ours;
 
 	if (!boot_drive || boot_drive->fs_type != FSt_FAT32)
 	{
@@ -193,6 +200,9 @@ Bool LimineExt2Ins(U8 boot_let, U8 sys_let, U8 *src_root="::")
 		"\n" ST_ERR_ST "System partition %C: must be ext2.\n", sys_let;
 		return FALSE;
 	}
+	dst = MStrPrint("%C:%s", boot_let, limine_ext2_files[0]);
+	ours = FileFind(dst); //Set up by an earlier run?
+	Free(dst);
 	dst = MStrPrint("%C:/Boot", boot_let);
 	DirMake(dst);
 	Free(dst);
@@ -213,7 +223,16 @@ Bool LimineExt2Ins(U8 boot_let, U8 sys_let, U8 *src_root="::")
 	{
 		src = MStrPrint("%s%s", src_root, limine_ext2_files[i]);
 		dst = MStrPrint("%C:%s", boot_let, limine_ext2_files[i]);
-		if (FileFind(src))
+		if (i >= 2 && !ours && FileFind(dst))
+		{//Another system's UEFI boot loader, on a shared EFI partition.
+			old = MStrPrint("%s.OLD", dst);
+			if (!FileFind(old) && !Copy(dst, old))
+				res = FALSE;
+			Free(old);
+		}
+		if (!res)
+			"\n" ST_ERR_ST "Can't back up %s\n", dst;
+		else if (FileFind(src))
 		{
 			if (!Copy(src, dst))
 				res = FALSE;
@@ -228,8 +247,11 @@ Bool LimineExt2Ins(U8 boot_let, U8 sys_let, U8 *src_root="::")
 	}
 	if (!res)
 		return FALSE;
-	if (sizeof(binary_limine_hdd_bin_data))
+	if (BlkDevIsGPT(boot_drive->bd))
+		"GPT disk: UEFI boot only.\n";
+	else if (sizeof(binary_limine_hdd_bin_data))
 		return LimineMHDIns(boot_let); //Also writes Limine.CONF.
-	"Limine HDD MBR not available: UEFI boot only.\n";
+	else
+		"Limine HDD MBR not available: UEFI boot only.\n";
 	return LimineCFGMake(boot_let);
 }
