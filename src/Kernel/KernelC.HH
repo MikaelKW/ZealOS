@@ -269,6 +269,7 @@ public extern Bool	Cd(U8 *dirname=NULL, Bool make_dirs=FALSE);
 public extern I64	Del(U8 *files_find_mask, Bool make_mask=FALSE, Bool del_dir=FALSE, Bool print_message=TRUE);
 public extern I64	Dir(U8 *files_find_mask="*", Bool full=FALSE);
 public extern Bool	DirMake(U8 *filename, I64 entry_count=0);
+public extern Bool	LinkMake(U8 *target, U8 *filename);
 public extern Bool	Drive(     U8 drv_let=0);
 public extern U0	DiskChange(U8 drv_let=0);
 public extern U0	HomeSet(U8 *dirname);

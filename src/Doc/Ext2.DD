@@ -18,7 +18,7 @@ $FG,5$Supported$FG$
 $FG,5$Limits$FG$
 * File names can have up to 37 characters, and only those $LK,"FileNameCheck",A="MN:FileNameCheck"$() allows.  Other names are not listed.  A directory that holds one can't be deleted.
 
-* Device files are not listed.  Neither are symbolic links that lead nowhere, or to something not listed.
+* Device files are not listed.
 
 * Owners and permissions are not used, except that a file nobody may write shows as read-only.  New files belong to $FG,2$root$FG$, with mode 644, and new directories with mode 755.
 
@@ -46,7 +46,11 @@ They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features
 * Volumes with the features $FG,2$inline_data$FG$, $FG,2$bigalloc$FG$, $FG,2$meta_bg$FG$ or $FG,2$casefold$FG$ are not mounted.  Neither are volumes on LVM, RAID or disk encryption.
 
 $FG,5$Symbolic Links$FG$
-A link shows and works like the file or directory it leads to.  ZealOS can't make links.
+A link shows and works like the file or directory it leads to.  $LK,"LinkMake",A="MN:LinkMake"$($FG,2$"Notes.TXT"$FG$,$FG,2$ "D:/Home/ToNotes.TXT"$FG$) makes a link $FG,2$ToNotes.TXT$FG$ that leads to $FG,2$Notes.TXT$FG$ in the same directory, $FG,2$D:/Home$FG$.
+
+* Links can be made on $FG,2$ext2$FG$ and $FG,2$ext3$FG$ volumes.  The first argument is stored as it is, so a relative one starts from the link's directory, not from the current one.  A drive letter is left out, because Linux doesn't know it, and it must be the link's own drive.
+
+* A link that leads nowhere, or to something not listed, is listed as an empty file with attribute $FG,2$L$FG$.  It can be deleted, but not read or written.
 
 * Links that start with $FG,2$/$FG$ start at the root of the same volume.  A link to a place on another volume doesn't work.
 

@@ -174,6 +174,8 @@ I64 Dir(U8 *files_find_mask, Bool full)
 					PutDirLink(tmpde1->name, tmpde1->full_name);
 				else
 					PutFileLink(tmpde1->name, tmpde1->full_name);
+				if (tmpde1->attr & RS_ATTR_DEAD_LINK)
+					" (link that leads nowhere)";
 				'\n';
 				DirEntryDel(tmpde1);
 				tmpde1 = tmpde2;
@@ -231,5 +233,40 @@ Bool DirMake(U8 *filename, I64 entry_count=0)
 		}
 		DirContextDel(dirc);
 	}
+	return res;
+}
+
+Bool LinkMake(U8 *target, U8 *filename)
+{//Make symbolic link filename, which leads to target.  Only on ext2 and ext3 drives.
+//A relative target starts from the link's directory, not from the current one.
+	U8			*path;
+	CDirContext	*dirc;
+	Bool		 res = FALSE;
+
+	if (*target == '~' || StrOcc(target, ':'))
+		path = FileNameAbs(target); //Has a drive letter.
+	else
+		path = StrNew(target);
+	if (dirc = DirContextNew(filename))
+	{
+		if (dirc->drive->fs_type != FSt_EXT2)
+			PrintErr("Links can only be made on ext2 and ext3 drives.\n");
+		else if (!*dirc->mask || !FileNameCheck(dirc->mask))
+			PrintErr("Invalid FileName: \"%s\".\n", dirc->mask);
+		else if (path[0] && path[1] == ':' && Letter2Drive(*path, FALSE) != dirc->drive)
+			PrintErr("A link can't lead to another drive: \"%s\".\n", target);
+		else
+		{
+			if (path[0] && path[1] == ':')
+				res = Ext2LinkMake(dirc->drive, Fs->cur_dir, dirc->mask, path + 2);
+			else
+				res = Ext2LinkMake(dirc->drive, Fs->cur_dir, dirc->mask, path);
+			if (res && !FileFind(dirc->mask))
+				"The link leads nowhere yet: \"%s\".\n", target;
+		}
+		DirContextDel(dirc);
+	}
+	Free(path);
+
 	return res;
 }

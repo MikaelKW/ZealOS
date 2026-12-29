@@ -3299,6 +3299,7 @@ class CISOPriDesc
 #define RS_ATTR_RESIDENT		0x200 //T
 #define RS_ATTR_CONTIGUOUS		0x400 //C
 #define RS_ATTR_FIXED 			0x800 //F
+#define RS_ATTR_DEAD_LINK		0x1000 //L Symbolic link that leads nowhere: can be listed and deleted.
 
 #help_index "File/CD DVD"
 //Media types for $LK,"DVDImageWrite",A="MN:DVDImageWrite"$()

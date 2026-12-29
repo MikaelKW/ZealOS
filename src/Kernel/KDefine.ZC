@@ -182,7 +182,8 @@ U0 SysDefinesLoad()
 						"X\0"
 						"T\0"
 						"C\0"
-						"F\0");
+						"F\0"
+						"L\0");
 
 	DefineListLoad("ST_FILE_UTIL_FLAGS",
 						"r\0"
