@@ -115,6 +115,8 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		BlkWrite(drive, fis, drive->drv_offset + br->file_system_info_sect, 1);
 		BlkWrite(drive, br, drive->drv_offset, 1);
 		FAT32Init(drive);
+		drive->cur_fat_blk[0] = 0x0FFFFF00 | br->media_desc; //Clus #0 holds the media type. Some UEFI firmware checks it.
+		LBts(&drive->fat_blk_dirty, 0);
 		ClusAlloc(drive, 0, 1, FALSE); //Alloc #1
 		br->root_clus = ClusAlloc(drive, 0, 1, FALSE);
 		BlkWrite(drive, br, drive->drv_offset, 1);
