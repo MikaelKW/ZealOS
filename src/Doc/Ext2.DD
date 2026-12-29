@@ -9,14 +9,16 @@ $FG,5$Supported$FG$
 
 * Features $FG,2$filetype$FG$, $FG,2$sparse_super$FG$ and $FG,2$large_file$FG$. Hash-indexed directories are read as plain ones, and lose the index when ZealOS changes them.
 
-* A volume with a journal ($FG,2$ext3$FG$), or with other features that allow it, is mounted read-only.
+* $FG,2$ext3$FG$ and $FG,2$ext4$FG$ volumes are mounted read-only.  See $LK,"ext3 and ext4",A="FF:::/Doc/Ext2.DD,ext3 and ext4:2"$.
 
-* A volume with features that rule out reading it, like $FG,2$ext4$FG$ extents, or with a damaged superblock, is not mounted.  It shows as type $FG,2$LINUX$FG$.
+* A volume with features that rule out reading it, or with a damaged superblock, is not mounted.  It shows as type $FG,2$LINUX$FG$.
+
+* Symbolic links.  See $LK,"Symbolic Links",A="FF:::/Doc/Ext2.DD,Symbolic Links:2"$.
 
 $FG,5$Limits$FG$
 * File names can have up to 37 characters, and only those $LK,"FileNameCheck",A="MN:FileNameCheck"$() allows.  Other names are not listed.  A directory that holds one can't be deleted.
 
-* Symbolic links and device files are not listed.
+* Device files are not listed.  Neither are symbolic links that lead nowhere, or to something not listed.
 
 * Owners and permissions are not used, except that a file nobody may write shows as read-only.  New files belong to $FG,2$root$FG$, with mode 644, and new directories with mode 755.
 
@@ -25,6 +27,30 @@ $FG,5$Limits$FG$
 * $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
 
 * Partitions on $FG,2$SATA$FG$ drives only.
+
+$FG,5$ext3 and ext4$FG$
+These can be read, but not written.  They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read.
+
+* The journal is not used.  If Linux was not shut down cleanly, or is only hibernated, the newest changes may be in the journal and not yet in the files.  $LK,"Mount",A="MN:Mount"$() warns about it, and files may be missing or damaged when read.  Mount the volume in Linux once to complete the changes.
+
+* Encrypted files and directories are not listed.
+
+* $LK,"DiskCheck",A="MN:DiskCheck"$() doesn't check $FG,2$ext4$FG$.  Use $FG,2$e2fsck$FG$ in Linux.
+
+* Volumes with the features $FG,2$inline_data$FG$, $FG,2$bigalloc$FG$, $FG,2$meta_bg$FG$ or $FG,2$casefold$FG$ are not mounted.  Neither are volumes on LVM, RAID or disk encryption.
+
+$FG,5$Symbolic Links$FG$
+A link shows and works like the file or directory it leads to.  ZealOS can't make links.
+
+* Links that start with $FG,2$/$FG$ start at the root of the same volume.  A link to a place on another volume doesn't work.
+
+* Writing to a link changes the file it leads to.
+
+* $LK,"Del",A="MN:Del"$() and $LK,"DelTree",A="MN:DelTree"$() delete the link, not what it leads to.  Nothing can be deleted by a path that goes through a link to a directory.  Use the real path.
+
+* Commands that work on a whole tree don't go into linked directories.  $LK,"CopyTree",A="MN:CopyTree"$() makes an empty directory instead.
+
+* $LK,"Copy",A="MN:Copy"$() and $LK,"Move",A="MN:Move"$() refuse to put a file onto itself by a link.
 
 $FG,5$Making an ext2 Partition$FG$
 $LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2$ FSt_EXT2$FG$) formats partition $FG,2$D$FG$ and, on an MBR disk, sets its partition type.
