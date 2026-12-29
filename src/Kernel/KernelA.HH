@@ -3380,6 +3380,345 @@ public class CDirEntry
 						 FUF_JUST_DD | FUF_JUST_SRC | FUF_JUST_AOT | FUF_JUST_JIT | FUF_JUST_GR | FUF_FLATTEN_TREE)
 #define FUG_FILE_FIND 	(FUF_JUST_DIRS | FUF_JUST_FILES | FUF_SCAN_PARENTS)
 
+//SAS2 disk controllers from LSI ("MPT 2.0"), see $LK,"::/Kernel/BlkDev/DiskSAS.ZC"$
+#define PCISC_SAS		0x7
+#define PCIV_LSI		0x1000
+
+//Registers
+#define SASR_DOORBELL		0x00
+#define SASR_WRITE_SEQ		0x04
+#define SASR_HOST_DIAG		0x08
+#define SASR_INT_STATUS		0x30
+#define SASR_INT_MASK		0x34
+#define SASR_REPLY_FREE_IDX	0x48
+#define SASR_REPLY_POST_IDX	0x6C
+#define SASR_REQ_POST_LOW	0xC0
+#define SASR_REQ_POST_HIGH	0xC4
+
+#define SAS_STATE_MASK			0xF0000000
+#define SAS_STATE_READY			0x10000000
+#define SAS_STATE_OPERATIONAL	0x20000000
+#define SAS_DOORBELLF_USED		0x08000000
+#define SAS_DOORBELL_UNIT_RESET	0x40000000
+#define SAS_DOORBELL_HANDSHAKE	0x42000000
+#define SAS_INTF_DOORBELL		0x00000001
+#define SAS_INTF_DOORBELL_BUSY	0x80000000
+#define SAS_DIAGF_RESET			0x04
+#define SAS_DIAGF_WRITE_ENABLE	0x80
+
+//Our sizes
+//We have one request of each kind at a time.
+#define SAS_REQ_TAG				1	//Commands for disks
+#define SAS_START_TAG			2	//Look for disks, can take minutes.
+#define SAS_CTRL_TAG			3	//Questions to the controller, also while a disk does not answer
+#define SAS_TAGS_NUM			4
+#define SAS_START_SECONDS		30
+#define SAS_LOST_SECONDS		10
+#define SAS_LOOK_SECONDS		2	//No answer for so long: Is the disk still there?
+#define SAS_REQ_SIZE			128
+#define SAS_REQ_FRAMES_SIZE		2048
+#define SAS_REPLY_SIZE			128
+#define SAS_FREE_QUEUE_DEPTH	32
+#define SAS_POST_QUEUE_DEPTH	128
+#define SAS_SENSE_SIZE			96
+#define SAS_BUF_SIZE			1024
+#define SAS_SERIAL_SIZE			21
+#define SAS_DISKS_MAX			128
+#define SAS_MAX_BLKS			1024	//In one command
+#define SAS_PORT_BASE			100		//CBlkDev.port_num of the first SAS disk
+
+#define SAS_WHO_DRIVER		4
+
+//Functions of request frames
+#define SAS_FUN_SCSI_IO		0x00
+#define SAS_FUN_TASK		0x01
+#define SAS_FUN_IOC_INIT	0x02
+#define SAS_FUN_IOC_FACTS	0x03
+#define SAS_FUN_CONFIG		0x04
+#define SAS_FUN_PORT_ENABLE	0x06
+#define SAS_FUN_UNIT_CTRL	0x1B
+#define SAS_TASK_TARGET_RESET	3
+#define SAS_UNIT_REMOVE_DEVICE	0x0D
+
+//Types of request and reply descriptors
+#define SAS_DESC_SCSI_IO	0
+#define SAS_DESC_PRIORITY	6
+#define SAS_DESC_DEFAULT	8
+#define SAS_DESC_ADDR_REPLY	1
+
+//$LK,"SASReplyWait",A="MN:SASReplyWait"$() results
+#define SAS_REPLY_NONE		0
+#define SAS_REPLY_GOOD		1
+#define SAS_REPLY_FRAME		2
+
+#define SAS_IOC_STATUS_MASK		0x7FFF
+#define SAS_IOC_RECOVERED		0x40
+#define SAS_IOC_INVALID_HANDLE	0x42
+#define SAS_IOC_NOT_THERE		0x43
+#define SAS_IOC_UNDERRUN		0x45
+
+//Errors above the sense data of a disk (0xKKAAQQ)
+#define SAS_ERR_TIMEOUT		0x1000000
+#define SAS_ERR_GONE		0x2000000
+#define SAS_ERR_BUSY		0x3000000
+#define SAS_ERR_FAILED		0x4000000
+
+#define SAS_SGE_FLAGS		0xD3000000 //Simple, 64-bit address, the only and last one
+#define SAS_SGEF_TO_CTRL	0x04000000
+#define SAS_IO_WRITE		0x01000000
+#define SAS_IO_READ			0x02000000
+#define SAS_SCSI_STATEF_SENSE_VALID	1
+
+#define SAS_CONFIG_HEADER			0
+#define SAS_CONFIG_READ				1
+#define SAS_CONFIG_PAGE_EXTENDED	0xF
+#define SAS_PAGE_UNIT				0x10
+#define SAS_PAGE_DEVICE				0x12
+#define SAS_PAGE_ADDR_HANDLE		0x20000000 //This one, otherwise the next one
+
+#define SAS_DEV_WAITS		4 //access_status
+#define SAS_DEV_TYPE_MASK	7
+#define SAS_DEV_TYPE_END	1 //Not an expander
+#define SAS_DEVF_SATA_DISK	0x080
+#define SAS_DEVF_SAS_DISK	0x400
+
+#define SCSI_TEST_READY			0x00
+#define SCSI_INQUIRY			0x12
+#define SCSI_START_STOP			0x1B
+#define SCSI_READ_CAPACITY_10	0x25
+#define SCSI_READ_10			0x28
+#define SCSI_WRITE_10			0x2A
+#define SCSI_FLUSH_CACHE		0x35
+#define SCSI_READ_16			0x88
+#define SCSI_WRITE_16			0x8A
+#define SCSI_SERVICE_IN_16		0x9E
+#define SCSI_READ_CAPACITY_16	0x10
+
+#define SCSI_CHECK_CONDITION	0x02
+#define SCSI_BUSY				0x08
+#define SCSI_TASK_SET_FULL		0x28
+
+#define SCSI_KEY_RECOVERED		0x1
+#define SCSI_KEY_ILLEGAL		0x5
+#define SCSI_KEY_ATTENTION		0x6
+#define SCSI_KEY_ABORTED		0xB
+#define SCSI_BECOMING_READY		0x0204
+#define SCSI_START_NEEDED		0x020402
+
+class CSASSGE
+{//Where the data is
+	U32 flags_size;
+	U64 addr;
+};
+
+class CSASIOReq
+{
+	U16		dev_handle;
+	U8		chain_offset,
+			function,
+			reserved1[8];
+	U32		sense_addr;
+	U16		sgl_flags;
+	U8		sense_size,
+			reserved2,
+			sgl_offset, //In units of 4 bytes
+			reserved3[7];
+	U32		data_size,
+			reserved4;
+	U16		cdb_size;
+	U8		reserved5[14],
+			lun[8];
+	U32		control;
+	U8		cdb[32];
+	CSASSGE	sge;
+};
+
+class CSASIOReply
+{
+	U16	dev_handle;
+	U8	size,
+		function,
+		reserved1[8],
+		scsi_status,
+		scsi_state;
+	U16	ioc_status;
+	U32	log_info,
+		transferred,
+		sense_count;
+};
+
+class CSASConfigReq
+{
+	U8		action,
+			reserved1[2],
+			function;
+	U16		ext_size;
+	U8		ext_type,
+			reserved2[13],
+			page_version,
+			page_size,
+			page_num,
+			page_type;
+	U32		page_addr;
+	CSASSGE	sge;
+};
+
+class CSASConfigReply
+{
+	U8	action,
+		reserved1,
+		size,
+		function;
+	U16	ext_size;
+	U8	ext_type,
+		reserved2[7];
+	U16	ioc_status;
+	U32	log_info;
+	U8	page_version,
+		page_size,
+		page_num,
+		page_type;
+};
+
+class CSASDevicePage
+{//What the firmware knows about a device
+	U8	header[8];
+	U16	slot,
+		enclosure;
+	U64	sas_addr;
+	U16	parent;
+	U8	phy,
+		access_status;
+	U16	dev_handle;
+	U8	attached_phy,
+		zone;
+	U32	dev_info;
+};
+
+class CSASPhy
+{
+	U8	port,
+		port_flags,
+		flags,
+		link_rate;
+	U32	dev_info;
+	U16	dev_handle,	//0: nothing connected
+		ctrl_handle;
+	U32	discovery_status,
+		reserved;
+};
+
+class CSASUnitPage
+{//What the firmware knows about its own connectors
+	U8		header[12],
+			phys_num,
+			reserved[3];
+	CSASPhy	phys[0];
+};
+
+class CSASTaskReq
+{
+	U16	dev_handle;
+	U8	reserved1,
+		function,
+		reserved2,
+		type;
+};
+
+class CSASUnitCtrlReq
+{
+	U8	operation,
+		reserved1[2],
+		function;
+	U16	dev_handle;
+};
+
+class CSASFactsReply
+{
+	U16	msg_version;
+	U8	size,
+		function,
+		reserved1[10];
+	U16	ioc_status;
+	U8	reserved2[8];
+	U16	req_credit,
+		product;
+	U32	capabilities,
+		firmware;
+	U16	req_frame_size; //In units of 4 bytes
+	U8	reserved3[14];
+	U16	post_queue_max;
+	U8	reply_frame_size,
+		reserved4[9];
+};
+
+class CSASInitReq
+{
+	U8	who,
+		reserved1[2],
+		function,
+		reserved2[8];
+	U16	msg_version,
+		header_version;
+	U8	reserved3[10];
+	U16	req_frame_size,
+		post_queue_depth,
+		free_queue_depth;
+	U32	sense_addr_high,
+		reply_addr_high;
+	U64	req_frames,
+		post_queue,
+		free_queue,
+		time;
+};
+
+public class CSASDisk
+{
+	U64		 sas_addr;
+	I64		 handle,	//The controller's number for it, 0: gone
+			 slot,
+			 blks,
+			 blk_size,
+			 scsi_type,	//0: disk
+			 err;
+	F64		 lost_time;	//When the controller did not know it any more, 0: it does.
+	Bool	 is_sata,
+			 is_known,	//We have asked for its name and size.
+			 is_unsure;	//It was away or reset, see $LK,"SASSameDiskCheck",A="MN:SASSameDiskCheck"$().
+	U8		 vendor[9],
+			 model[17],
+			 serial[SAS_SERIAL_SIZE];
+};
+
+#define SASf_LOCKED			0
+#define SASf_RUNNING		1
+#define SASf_RESET_NEEDED	2
+#define SASF_RUNNING		(1 << SASf_RUNNING)
+#define SASF_RESET_NEEDED	(1 << SASf_RESET_NEEDED)
+
+public class CSASCtrl
+{
+	U8			*regs;
+	CTask		*owning_task;
+	I64			 flags,
+				 pci_id,
+				 firmware,
+				 free_idx,
+				 post_idx,
+				 disks_num,
+				 req_size,
+				 goodbyes_num,			//Disks that we told the firmware to forget
+				 results[SAS_TAGS_NUM];	//SAS_REPLY_ numbers
+	U8			*req_frames,
+				*reply_frames,
+				*sense,
+				*buf;
+	U32			*free_queue;
+	U64			*post_queue;
+	CSASDisk	*disks;
+	U8			 replies[SAS_TAGS_NUM * SAS_REPLY_SIZE];
+};
+
 #help_index "File/Low Level"
 //See $LK,"ST_BLKDEV_TYPES",A="MN:ST_BLKDEV_TYPES"$
 #define BDT_NULL				0
@@ -3440,6 +3779,7 @@ public class CBlkDev
 				 locked_flags,
 				 port_num;
 	U16 		*dev_id_record;
+	CSASDisk	*sas_disk; //NULL: AHCI
 	F64 		 last_time;
 };
 

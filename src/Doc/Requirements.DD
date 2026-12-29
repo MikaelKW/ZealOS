@@ -18,6 +18,8 @@ $FG,5$Supported Hardware$FG$
 
 * SATA hard drives. (SATA, mSATA, m.2)
 
+* SAS and SATA hard drives at $LK,"LSI SAS2 controllers",A="FI:::/Kernel/BlkDev/DiskSAS.ZC"$ (SAS 9200, 9207, 9210 and 9211 series), as additional drives.  $LK,"Mount",A="MN:Mount"$ also finds those connected while ZealOS runs.  The PC needs an AHCI controller as well, and ZealOS can't start from these drives.
+
 * A few networking cards.
 
 $FG,5$Unsupported Hardware$FG$

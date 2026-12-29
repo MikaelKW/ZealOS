@@ -393,6 +393,8 @@ U0 DriveRep()
 								"ST_BLKDEV_TYPES";
 			if (bd->ahci_port)
 				"SATA Port: %02d", bd->port_num;
+			else if (bd->sas_disk)
+				"SAS Port: %d", bd->port_num;
 			'\n';
 
 			if (st = DriveModelNum(drv_let))
