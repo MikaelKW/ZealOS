@@ -372,7 +372,7 @@ extern			Bool			 BlkDevIsGPT(		CBlkDev *bd);
 extern			I64				 AHCIAtaBlksRead(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern 			I64				 AHCIAtaBlksWrite(	CBlkDev *bd, U8 *buf, I64 blk, I64 count);
 extern			U0				 AHCIAtaFlush(		CBlkDev *bd);
-extern			CSASCtrl		*sas_ctrl;
+extern			CSASCtrl		*sas_ctrls;
 extern			I64				 SASInit();
 extern			CSASDisk		*SASPortDisk(I64 port_num);
 extern			U0				 SASPortInit(CBlkDev *bd, I64 port_num);

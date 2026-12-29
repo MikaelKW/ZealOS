@@ -3423,9 +3423,9 @@ public class CDirEntry
 #define SAS_SENSE_SIZE			96
 #define SAS_BUF_SIZE			1024
 #define SAS_SERIAL_SIZE			21
-#define SAS_DISKS_MAX			128
+#define SAS_DISKS_MAX			100		//At each controller
 #define SAS_MAX_BLKS			1024	//In one command
-#define SAS_PORT_BASE			100		//CBlkDev.port_num of the first SAS disk
+#define SAS_PORT_BASE			100		//CBlkDev.port_num of the first disk at the first SAS controller, 200 at the second
 
 #define SAS_WHO_DRIVER		4
 
@@ -3683,8 +3683,11 @@ class CSASInitReq
 		time;
 };
 
+extern class CSASCtrl;
+
 public class CSASDisk
 {
+	CSASCtrl *ctrl;
 	U64		 sas_addr;
 	I64		 handle,	//The controller's number for it, 0: gone
 			 slot,
@@ -3701,20 +3704,20 @@ public class CSASDisk
 			 serial[SAS_SERIAL_SIZE];
 };
 
-#define SASf_LOCKED			0
-#define SASf_RUNNING		1
-#define SASf_RESET_NEEDED	2
-#define SASf_SAS3			3
+#define SASf_RUNNING		0
+#define SASf_RESET_NEEDED	1
+#define SASf_SAS3			2
 #define SASF_RUNNING		(1 << SASf_RUNNING)
 #define SASF_RESET_NEEDED	(1 << SASf_RESET_NEEDED)
 #define SASF_SAS3			(1 << SASf_SAS3)
 
 public class CSASCtrl
 {
+	CSASCtrl	*next;
 	U8			*regs;
-	CTask		*owning_task;
 	I64			 flags,
 				 pci_id,
+				 port_base,	//CBlkDev.port_num of its first disk
 				 firmware,
 				 free_idx,
 				 post_idx,
