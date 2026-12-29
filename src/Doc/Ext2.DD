@@ -7,9 +7,9 @@ $LK,"Mount",A="MN:Mount"$() finds ext2 on MBR partitions of type $FG,2$0x83$FG$ 
 $FG,5$Supported$FG$
 * Revision 0 and 1, block sizes 1K, 2K and 4K.
 
-* Features $FG,2$filetype$FG$, $FG,2$sparse_super$FG$ and $FG,2$large_file$FG$. Hash-indexed directories are read as plain ones, and lose the index when ZealOS changes them.
+* Features $FG,2$filetype$FG$, $FG,2$sparse_super$FG$ and $FG,2$large_file$FG$. The hash index of large directories ($FG,2$dir_index$FG$) is kept up to date, and made when a directory gets larger than one block.
 
-* $FG,2$ext3$FG$ volumes can be written after a clean shutdown.  $FG,2$ext4$FG$ volumes are mounted read-only.  See $LK,"ext3 and ext4",A="FF:::/Doc/Ext2.DD,ext3 and ext4:2"$.
+* $FG,2$ext3$FG$ and $FG,2$ext4$FG$ volumes can be written after a clean shutdown.  See $LK,"ext3 and ext4",A="FF:::/Doc/Ext2.DD,ext3 and ext4:2"$.
 
 * A volume with features that rule out reading it, or with a damaged superblock, is not mounted.  It shows as type $FG,2$LINUX$FG$.
 
@@ -26,14 +26,12 @@ $FG,5$Limits$FG$
 
 * $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
 
-* Partitions on $FG,2$SATA$FG$ drives only.
+* Partitions on $FG,2$SATA$FG$ and $FG,2$SAS$FG$ drives only.
 
 $FG,5$ext3 and ext4$FG$
-They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read.
+They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read and written: extents, checksums, 64-bit block numbers and flexible groups.
 
-* $FG,2$ext4$FG$ is always read-only.
-
-* $FG,2$ext3$FG$ can be written if it was shut down cleanly, so that its journal is empty.  ZealOS doesn't write to the journal: a power failure has the same effect as on $FG,2$ext2$FG$, see $LK,"Safety",A="FF:::/Doc/Ext2.DD,Safety:2"$.
+* They can be written if they were shut down cleanly, so that the journal is empty.  ZealOS doesn't write to the journal: a power failure has the same effect as on $FG,2$ext2$FG$, see $LK,"Safety",A="FF:::/Doc/Ext2.DD,Safety:2"$.
 
 * If Linux was not shut down cleanly, or is only hibernated, the newest changes are in the journal and not yet in the files.  $LK,"Mount",A="MN:Mount"$() reads them from there, and says so.  Nothing is changed on the disk, and the volume is read-only until it has been mounted in Linux once.
 
@@ -41,14 +39,16 @@ They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features
 
 * Encrypted files and directories are not listed.
 
-* $LK,"DiskCheck",A="MN:DiskCheck"$() doesn't check $FG,2$ext4$FG$.  Use $FG,2$e2fsck$FG$ in Linux.
+* An $FG,2$ext4$FG$ volume is read-only if it is not clean, if a checksum is wrong when it is mounted, or if it has one of the features $FG,2$quota$FG$, $FG,2$project$FG$, $FG,2$encrypt$FG$ or $FG,2$verity$FG$, or one that ZealOS doesn't know.  It also becomes read-only after an error while writing.  Run $FG,2$e2fsck$FG$ in Linux, then mount it again.
+
+* Files that ZealOS writes have no nanoseconds in their times, and lose blocks that were reserved but not used.
 
 * Volumes with the features $FG,2$inline_data$FG$, $FG,2$bigalloc$FG$, $FG,2$meta_bg$FG$ or $FG,2$casefold$FG$ are not mounted.  Neither are volumes on LVM, RAID or disk encryption.
 
 $FG,5$Symbolic Links$FG$
 A link shows and works like the file or directory it leads to.  $LK,"LinkMake",A="MN:LinkMake"$($FG,2$"Notes.TXT"$FG$,$FG,2$ "D:/Home/ToNotes.TXT"$FG$) makes a link $FG,2$ToNotes.TXT$FG$ that leads to $FG,2$Notes.TXT$FG$ in the same directory, $FG,2$D:/Home$FG$.
 
-* Links can be made on $FG,2$ext2$FG$ and $FG,2$ext3$FG$ volumes.  The first argument is stored as it is, so a relative one starts from the link's directory, not from the current one.  A drive letter is left out, because Linux doesn't know it, and it must be the link's own drive.
+* The first argument is stored as it is, so a relative one starts from the link's directory, not from the current one.  A drive letter is left out, because Linux doesn't know it, and it must be the link's own drive.
 
 * A link that leads nowhere, or to something not listed, is listed as an empty file with attribute $FG,2$L$FG$.  It can be deleted, but not read or written.
 
@@ -83,9 +83,9 @@ The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the k
 The installer's Upgrade option asks for the $FG,2$FAT32$FG$ partition, too, and updates the kernel and the $FG,2$Limine$FG$ files there.
 
 $FG,5$Safety$FG$
-$FG,2$ext2$FG$ has no journal, and that of $FG,2$ext3$FG$ is not used for writing.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
+$FG,2$ext2$FG$ has no journal, and that of $FG,2$ext3$FG$ and $FG,2$ext4$FG$ is not used for writing.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume, but $FG,2$ext4$FG$ read-only.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
 
-$LK,"DiskCheck",A="MN:DiskCheck"$() compares the free counts with the bitmaps, and can correct the counts.  It is not a replacement for $FG,2$e2fsck$FG$.
+$LK,"DiskCheck",A="MN:DiskCheck"$() compares the free counts with the bitmaps, checks the checksums of the bitmaps, and can correct the counts.  It is not a replacement for $FG,2$e2fsck$FG$.
 
 $FG,5$Implementation$FG$
 $LK,"CDirEntry",A="MN:CDirEntry"$'s $FG,2$clus$FG$ is the inode number.  Block numbers in ext2 count from the start of the partition; the driver adds $LK,"CDrive",A="MN:CDrive"$'s $FG,2$drv_offset$FG$.  The superblock and the group descriptors are kept in memory in $LK,"CExt2Info",A="FF:::/Kernel/BlkDev/FileSysExt2.ZC,class CExt2Info"$, and written at the end of each operation by $LK,"Ext2MetaFlush",A="FF:::/Kernel/BlkDev/FileSysExt2.ZC,U0 Ext2MetaFlush"$().  Only the first copy of them is updated, like in Linux.
