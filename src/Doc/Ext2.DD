@@ -9,7 +9,7 @@ $FG,5$Supported$FG$
 
 * Features $FG,2$filetype$FG$, $FG,2$sparse_super$FG$ and $FG,2$large_file$FG$. Hash-indexed directories are read as plain ones, and lose the index when ZealOS changes them.
 
-* $FG,2$ext3$FG$ and $FG,2$ext4$FG$ volumes are mounted read-only.  See $LK,"ext3 and ext4",A="FF:::/Doc/Ext2.DD,ext3 and ext4:2"$.
+* $FG,2$ext3$FG$ volumes can be written after a clean shutdown.  $FG,2$ext4$FG$ volumes are mounted read-only.  See $LK,"ext3 and ext4",A="FF:::/Doc/Ext2.DD,ext3 and ext4:2"$.
 
 * A volume with features that rule out reading it, or with a damaged superblock, is not mounted.  It shows as type $FG,2$LINUX$FG$.
 
@@ -29,9 +29,15 @@ $FG,5$Limits$FG$
 * Partitions on $FG,2$SATA$FG$ drives only.
 
 $FG,5$ext3 and ext4$FG$
-These can be read, but not written.  They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read.
+They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read.
 
-* The journal is not used.  If Linux was not shut down cleanly, or is only hibernated, the newest changes may be in the journal and not yet in the files.  $LK,"Mount",A="MN:Mount"$() warns about it, and files may be missing or damaged when read.  Mount the volume in Linux once to complete the changes.
+* $FG,2$ext4$FG$ is always read-only.
+
+* $FG,2$ext3$FG$ can be written if it was shut down cleanly, so that its journal is empty.  ZealOS doesn't write to the journal: a power failure has the same effect as on $FG,2$ext2$FG$, see $LK,"Safety",A="FF:::/Doc/Ext2.DD,Safety:2"$.
+
+* If Linux was not shut down cleanly, or is only hibernated, the newest changes are in the journal and not yet in the files.  $LK,"Mount",A="MN:Mount"$() reads them from there, and says so.  Nothing is changed on the disk, and the volume is read-only until it has been mounted in Linux once.
+
+* If the journal is damaged, or has changes in a format that ZealOS can't read ($FG,2$fast_commit$FG$), $LK,"Mount",A="MN:Mount"$() warns that the newest changes may be missing or damaged.  Mount the volume in Linux once to complete them.
 
 * Encrypted files and directories are not listed.
 
@@ -73,7 +79,7 @@ The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the k
 The installer's Upgrade option asks for the $FG,2$FAT32$FG$ partition, too, and updates the kernel and the $FG,2$Limine$FG$ files there.
 
 $FG,5$Safety$FG$
-ext2 has no journal.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
+$FG,2$ext2$FG$ has no journal, and that of $FG,2$ext3$FG$ is not used for writing.  While ZealOS writes, the volume is marked "not clean", and it is marked clean again at the end of each operation.  Both times, $LK,"BlkFlush",A="MN:BlkFlush"$() makes the disk empty its write cache, so that the marks and the other writes reach the disk in the right order.  If the power fails half way, or an error stops a write, the mark stays until $FG,2$e2fsck$FG$ is run in Linux.  ZealOS still mounts such a volume.  When a file is overwritten, the old blocks are freed only after the new data is written, if there is room for both.
 
 $LK,"DiskCheck",A="MN:DiskCheck"$() compares the free counts with the bitmaps, and can correct the counts.  It is not a replacement for $FG,2$e2fsck$FG$.
 
