@@ -12,6 +12,7 @@ CSASCtrl	*sas_ctrls = NULL,	//All controllers
 			*sas_ctrl  = NULL;	//The one that is used now, chosen by $LK,"SASLock",A="MN:SASLock"$()
 CTask		*sas_owning_task = NULL;
 I64			 sas_locked = FALSE;
+Bool		 sas_is_init = FALSE;
 
 U32 SASRegRead(I64 rg)
 {
@@ -407,7 +408,7 @@ I64 SASHandlesFind()
 	I64				 i, handle = 0xFFFF, res = 0;
 
 	for (i = 0; i < sas->disks_num; i++)
-		sas->disks[i].handle = 0;
+		sas->disks[i].is_found = FALSE; //Keep the handle for now. Other tasks can look at the disk in the meantime.
 
 	while (SASConfigPageRead(SAS_PAGE_DEVICE, 0, handle, &page, sizeof(CSASDevicePage)))
 	{//Each time we get the one after the handle.
@@ -436,6 +437,7 @@ I64 SASHandlesFind()
 				res++;
 				if (disk->lost_time)
 					disk->is_unsure = TRUE;
+				disk->is_found = TRUE;
 				disk->handle  = handle;
 				disk->lost_time = 0;
 				disk->slot	  = page.slot;
@@ -446,8 +448,12 @@ next_device:
 	}
 
 	for (i = 0; i < sas->disks_num; i++)
-		if (!sas->disks[i].handle && !sas->disks[i].lost_time)
-			sas->disks[i].lost_time = tS;
+		if (!sas->disks[i].is_found)
+		{
+			sas->disks[i].handle = 0;
+			if (!sas->disks[i].lost_time)
+				sas->disks[i].lost_time = tS;
+		}
 
 	return res;
 }
@@ -561,7 +567,8 @@ Bool SASLock(CSASCtrl *sas)
 		if (sas_owning_task && !TaskValidate(sas_owning_task))
 		{//Killed while its command was running
 			sas_owning_task = NULL;
-			sas_ctrl->flags |= SASF_RESET_NEEDED;
+			if (sas_ctrl)
+				sas_ctrl->flags |= SASF_RESET_NEEDED;
 			LBtr(&sas_locked, 0);
 		}
 		else
@@ -874,10 +881,17 @@ U8 *SASRegsMap(I64 addr)
 }
 
 U0 SASCtrlAdd(I64 bdf, I64 id)
-{//Start a controller and look for its disks.
+{//Start a controller and look for its disks. The caller has the lock.
 	CSASCtrl	*sas, **last = &sas_ctrls;
 	I64			 i, bar, port_base = SAS_PORT_BASE;
-	Bool		 unlock;
+
+	while (*last)
+	{
+		if ((*last)->bdf == bdf)
+			return; //Added by a task that was killed before it had them all
+		port_base = (*last)->port_base + SAS_DISKS_MAX;
+		last	  = &(*last)->next;
+	}
 
 	"\nSAS: Controller found, PCI ID %04X\n", id >> 16;
 	bar = PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_BASE1);
@@ -903,15 +917,10 @@ U0 SASCtrlAdd(I64 bdf, I64 id)
 	sas->sense			= CAllocAligned(SAS_SENSE_SIZE, 16, sys_task->code_heap);
 	sas->buf			= CAllocAligned(SAS_BUF_SIZE, 16, sys_task->code_heap);
 	sas->disks			= CAlloc(SAS_DISKS_MAX * sizeof(CSASDisk), sys_task);
-	while (*last)
-	{
-		port_base = (*last)->port_base + SAS_DISKS_MAX;
-		last	  = &(*last)->next;
-	}
-	sas->port_base	= port_base;
-	*last			= sas;
+	sas->bdf			= bdf;
+	sas->port_base		= port_base;
 
-	unlock = SASLock(sas);
+	sas_ctrl = sas;
 	if (SASStart)
 	{
 		"SAS: Firmware %d.%02d.%02d.%02d\n", sas->firmware.u8[3], sas->firmware.u8[2],
@@ -924,17 +933,20 @@ U0 SASCtrlAdd(I64 bdf, I64 id)
 			'\n';
 		}
 	}
-	if (unlock)
-		SASUnlock;
+	*last = sas; //Other tasks see it only now that its disks are known.
 }
 
 I64 SASInit()
-{//Look for controllers and their disks. Returns the number of disks. Without a controller it is quick.
+{//Look for controllers and their disks. Returns the number of disks. Without a controller it is quick. It can take some
+//seconds with one, so another task that needs a disk in that time waits.
 	CSASCtrl	*sas;
 	I64			 i, bdf, id, res = 0;
+	Bool		 unlock;
 
-	if (!sas_ctrls)
-		for (i = 0; (bdf = PCIClassFind(PCIC_STORAGE << 16 | PCISC_SAS << 8, i)) != -1; i++)
+	if (!sas_is_init)
+	{
+		unlock = SASLock(sas_ctrl);
+		for (i = 0; !sas_is_init && (bdf = PCIClassFind(PCIC_STORAGE << 16 | PCISC_SAS << 8, i)) != -1; i++)
 		{
 			id = PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_VENDOR_ID);
 			if (id & 0xFFFF == PCIV_LSI)
@@ -954,6 +966,10 @@ I64 SASInit()
 						SASCtrlAdd(bdf, id);
 				}
 		}
+		sas_is_init = TRUE;
+		if (unlock)
+			SASUnlock;
+	}
 
 	for (sas = sas_ctrls; sas; sas = sas->next)
 		res += sas->disks_num;

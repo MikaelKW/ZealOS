@@ -3697,6 +3697,7 @@ public class CSASDisk
 			 err;
 	F64		 lost_time;	//When the controller did not know it any more, 0: it does.
 	Bool	 is_sata,
+			 is_found,	//By the last $LK,"SASHandlesFind",A="MN:SASHandlesFind"$()
 			 is_known,	//We have asked for its name and size.
 			 is_unsure;	//It was away or reset, see $LK,"SASSameDiskCheck",A="MN:SASSameDiskCheck"$().
 	U8		 vendor[9],
@@ -3717,6 +3718,7 @@ public class CSASCtrl
 	U8			*regs;
 	I64			 flags,
 				 pci_id,
+				 bdf,		//Place on the PCI bus
 				 port_base,	//CBlkDev.port_num of its first disk
 				 firmware,
 				 free_idx,
