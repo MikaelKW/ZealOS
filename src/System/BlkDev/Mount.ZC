@@ -29,7 +29,9 @@ public I64 SATARep(I64 bd_type=BDT_NULL)
 		"\nAHCI version %X.%1X%1X\n\n",
 			blkdev.ahci_hba->version >> 16, (blkdev.ahci_hba->version & 0xFF00) >> 8, blkdev.ahci_hba->version & 0xFF;
 
-	if (dev.pci_head)
+	if (PCIClassFind(PCIC_STORAGE << 16 | PCISC_AHCI << 8 + 1, 0) == -1)
+		"No AHCI controller\n";
+	else if (dev.pci_head)
 	{
 		pci = PCIDevFind(PCIC_STORAGE, PCISC_AHCI);
 		if (!IsRaw)
@@ -152,7 +154,7 @@ U8 Mount2(U8 boot_drive_let, CDoc *_doc, Bool _caller_is_prtdisk)
 {//If _doc, called by $LK,"::/Kernel/KConfig.ZC"$ else called by $LK,"Mount",A="MN:Mount"$().
 	I64		 count, total = 0, num_hints, drv_let, type, prt_num, port;
 	U8		 blks_buf[STR_LEN], addr_buf[STR_LEN], port_str[STR_LEN],
-			*filename = NULL, *filename2 = NULL, res = 0;
+			*filename = NULL, *filename2 = NULL, *code, res = 0;
 	Bool	 whole_drive, make_free;
 	CDoc	*doc;
 
@@ -242,7 +244,9 @@ U8 Mount2(U8 boot_drive_let, CDoc *_doc, Bool _caller_is_prtdisk)
 			if (port >= SAS_PORT_BASE)
 			{
 				DocPrint(doc, "\"SASPortInit(bd, %d);\n\";\n", port);
-				DocPrint(doc, "SASPortInit(bd, %d);\n", port);
+				code = CallExtStr("SASPortCode", port);
+				DocPrint(doc, "%s\n", code);
+				Free(code);
 			}
 			else if (port != -1 && *port_str)
 			{

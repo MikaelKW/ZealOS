@@ -120,12 +120,17 @@ U0 Mem32DevFree(U8 *base)
 }
 
 U8 *Mem64DevAlloc(I64 *_pages1Gig)
-{//Alloc 64-bit address space for device.
+{//Alloc 64-bit address space for device. Returns NULL if there is none left.
 	U8 *a;
 	I64 i = *_pages1Gig, *pte;
 
 	while (LBts(&sys_semas[SEMA_DEV_MEM], 0))
 		Yield;
+	if (dev.mem64_ptr - i << 30 < mem_physical_space)
+	{//Never take the addresses of memory.
+		LBtr(&sys_semas[SEMA_DEV_MEM], 0);
+		return NULL;
+	}
 	while (i--)
 	{
 		a = dev.mem64_ptr -= 1 << 30;

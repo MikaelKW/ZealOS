@@ -137,7 +137,7 @@ I64 AHCIPortSignatureGet(I64 port_num)
 
 	if (SASPortDisk(port_num))
 		return AHCI_PxSIG_ATA; //A hard drive
-	if (port_num < 0 || port_num > AHCI_MAX_PORTS)
+	if (port_num < 0 || port_num >= AHCI_MAX_PORTS)
 		return NULL;
 
 	port = &blkdev.ahci_hba->ports[port_num];

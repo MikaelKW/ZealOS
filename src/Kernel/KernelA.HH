@@ -3380,7 +3380,7 @@ public class CDirEntry
 						 FUF_JUST_DD | FUF_JUST_SRC | FUF_JUST_AOT | FUF_JUST_JIT | FUF_JUST_GR | FUF_FLATTEN_TREE)
 #define FUG_FILE_FIND 	(FUF_JUST_DIRS | FUF_JUST_FILES | FUF_SCAN_PARENTS)
 
-//SAS2 disk controllers from LSI ("MPT 2.0"), see $LK,"::/Kernel/BlkDev/DiskSAS.ZC"$
+//SAS2 and SAS3 disk controllers from LSI ("MPT 2.0" to "2.6"), see $LK,"::/Kernel/BlkDev/DiskSAS.ZC"$
 #define PCISC_SAS		0x7
 #define PCIV_LSI		0x1000
 
@@ -3423,9 +3423,9 @@ public class CDirEntry
 #define SAS_SENSE_SIZE			96
 #define SAS_BUF_SIZE			1024
 #define SAS_SERIAL_SIZE			21
-#define SAS_DISKS_MAX			128
+#define SAS_DISKS_MAX			100		//At each controller
 #define SAS_MAX_BLKS			1024	//In one command
-#define SAS_PORT_BASE			100		//CBlkDev.port_num of the first SAS disk
+#define SAS_PORT_BASE			100		//CBlkDev.port_num of the first disk at the first SAS controller, 200 at the second
 
 #define SAS_WHO_DRIVER		4
 
@@ -3465,6 +3465,7 @@ public class CDirEntry
 
 #define SAS_SGE_FLAGS		0xD3000000 //Simple, 64-bit address, the only and last one
 #define SAS_SGEF_TO_CTRL	0x04000000
+#define SAS_SGE3_FLAGS		0x40 //Simple, the only and last one
 #define SAS_IO_WRITE		0x01000000
 #define SAS_IO_READ			0x02000000
 #define SAS_SCSI_STATEF_SENSE_VALID	1
@@ -3476,7 +3477,8 @@ public class CDirEntry
 #define SAS_PAGE_DEVICE				0x12
 #define SAS_PAGE_ADDR_HANDLE		0x20000000 //This one, otherwise the next one
 
-#define SAS_DEV_WAITS		4 //access_status
+#define SAS_DEV_WAITS		4 //access_status: SATA disk, not ready for commands yet, or gone
+#define SAS_LINK_RATE_MIN	8 //1.5 Gb/s, smaller numbers: no connection
 #define SAS_DEV_TYPE_MASK	7
 #define SAS_DEV_TYPE_END	1 //Not an expander
 #define SAS_DEVF_SATA_DISK	0x080
@@ -3511,6 +3513,14 @@ class CSASSGE
 	U64 addr;
 };
 
+class CSASSGE3
+{//Where the data is, for disk commands of SAS3 controllers
+	U64 addr;
+	U32 size;
+	U8	reserved[3],
+		flags;
+};
+
 class CSASIOReq
 {
 	U16		dev_handle;
@@ -3530,7 +3540,8 @@ class CSASIOReq
 			lun[8];
 	U32		control;
 	U8		cdb[32];
-	CSASSGE	sge;
+	CSASSGE	sge; //SAS3: CSASSGE3
+	U8		reserved6[4];
 };
 
 class CSASIOReply
@@ -3672,8 +3683,11 @@ class CSASInitReq
 		time;
 };
 
+extern class CSASCtrl;
+
 public class CSASDisk
 {
+	CSASCtrl *ctrl;
 	U64		 sas_addr;
 	I64		 handle,	//The controller's number for it, 0: gone
 			 slot,
@@ -3683,6 +3697,7 @@ public class CSASDisk
 			 err;
 	F64		 lost_time;	//When the controller did not know it any more, 0: it does.
 	Bool	 is_sata,
+			 is_found,	//By the last $LK,"SASHandlesFind",A="MN:SASHandlesFind"$()
 			 is_known,	//We have asked for its name and size.
 			 is_unsure;	//It was away or reset, see $LK,"SASSameDiskCheck",A="MN:SASSameDiskCheck"$().
 	U8		 vendor[9],
@@ -3690,18 +3705,21 @@ public class CSASDisk
 			 serial[SAS_SERIAL_SIZE];
 };
 
-#define SASf_LOCKED			0
-#define SASf_RUNNING		1
-#define SASf_RESET_NEEDED	2
+#define SASf_RUNNING		0
+#define SASf_RESET_NEEDED	1
+#define SASf_SAS3			2
 #define SASF_RUNNING		(1 << SASf_RUNNING)
 #define SASF_RESET_NEEDED	(1 << SASf_RESET_NEEDED)
+#define SASF_SAS3			(1 << SASf_SAS3)
 
 public class CSASCtrl
 {
+	CSASCtrl	*next;
 	U8			*regs;
-	CTask		*owning_task;
 	I64			 flags,
 				 pci_id,
+				 bdf,		//Place on the PCI bus
+				 port_base,	//CBlkDev.port_num of its first disk
 				 firmware,
 				 free_idx,
 				 post_idx,
