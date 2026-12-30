@@ -37,7 +37,7 @@ Bool Ext2CFileLoad(CFile *f)
 	{
 		unlock = DriveLock(f->drive);
 		if (Ext2InodeRead(f->drive, f->de.clus, &inode))
-			data = Ext2InodeDataRead(f->drive, &inode, &size);
+			data = Ext2InodeDataRead(f->drive, f->de.clus, &inode, &size);
 		if (unlock)
 			DriveUnlock(f->drive);
 	}
