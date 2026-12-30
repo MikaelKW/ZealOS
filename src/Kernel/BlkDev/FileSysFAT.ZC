@@ -710,7 +710,8 @@ Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_cha
 						if (free_old_chain)
 							FAT32FreeClus(drive, buf[cur_dir_entry].clus_lo + buf[cur_dir_entry].clus_hi << 16);
 						if (!written)
-						{
+						{//Keep the short name. The long name's checksum belongs to it.
+							MemCopy(de[de_count - 1].name, buf[cur_dir_entry].name, 11);
 							MemCopy(&buf[cur_dir_entry], &de[de_count - 1], sizeof(CFAT32DirEntry));
 							BlkWrite(drive, &buf[cur_dir_entry & -FAT32_ENTRIES_PER_BLK], 
 									 drive->data_area + cur_dir_clus * drive->spc + cur_dir_entry >> FAT32_ENTRIES_BITS, 1);
