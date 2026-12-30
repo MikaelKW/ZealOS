@@ -39,13 +39,15 @@ They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features
 
 * Encrypted files and directories are not listed.
 
-* An $FG,2$ext4$FG$ volume is read-only if it is not clean, if a checksum is wrong when it is mounted, or if it has one of the features $FG,2$quota$FG$, $FG,2$project$FG$, $FG,2$encrypt$FG$, $FG,2$verity$FG$, $FG,2$inline_data$FG$ or $FG,2$casefold$FG$, or one that ZealOS doesn't know.  It also becomes read-only after an error while writing.  Run $FG,2$e2fsck$FG$ in Linux, then mount it again.
+* An $FG,2$ext4$FG$ volume is read-only if it is not clean, if a checksum is wrong when it is mounted, or if it has one of the features $FG,2$quota$FG$, $FG,2$project$FG$, $FG,2$encrypt$FG$, $FG,2$verity$FG$ or $FG,2$bigalloc$FG$, or one that ZealOS doesn't know.  It also becomes read-only after an error while writing.  Run $FG,2$e2fsck$FG$ in Linux, then mount it again.
 
 * Files that ZealOS writes have no nanoseconds in their times, and lose blocks that were reserved but not used.
 
-* In a $FG,2$casefold$FG$ directory, upper and lower case are the same.  ZealOS does this for the letters A to Z only, Linux for all alphabets.
+* In a $FG,2$casefold$FG$ directory, upper and lower case are the same.  ZealOS does this for the letters A to Z only, Linux for all alphabets.  That is why new names in such a directory must be ASCII.
 
-* Volumes with the feature $FG,2$bigalloc$FG$ are not mounted.  Neither are volumes on LVM, RAID or disk encryption.
+* With $FG,2$inline_data$FG$, small files and directories are kept in their inodes.  ZealOS moves them into blocks when it changes them.
+
+* Volumes on LVM, RAID or disk encryption are not mounted.
 
 $FG,5$Symbolic Links$FG$
 A link shows and works like the file or directory it leads to.  $LK,"LinkMake",A="MN:LinkMake"$($FG,2$"Notes.TXT"$FG$,$FG,2$ "D:/Home/ToNotes.TXT"$FG$) makes a link $FG,2$ToNotes.TXT$FG$ that leads to $FG,2$Notes.TXT$FG$ in the same directory, $FG,2$D:/Home$FG$.
