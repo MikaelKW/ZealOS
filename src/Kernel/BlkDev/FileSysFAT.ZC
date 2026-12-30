@@ -726,7 +726,7 @@ Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_cha
 							i--;
 							BlkWrite(drive, &buf[(cur_dir_entry - i) & -FAT32_ENTRIES_PER_BLK], 
 									 drive->data_area + cur_dir_clus * drive->spc + (cur_dir_entry - i) >> FAT32_ENTRIES_BITS,
-									 (i + FAT32_ENTRIES_PER_BLK) >> FAT32_ENTRIES_BITS);
+									 cur_dir_entry >> FAT32_ENTRIES_BITS - (cur_dir_entry - i) >> FAT32_ENTRIES_BITS + 1);
 							if (i == cur_dir_entry && 0 < last_dir_clus < 0x0FFFFFF8)
 							{
 								i = 1;
@@ -734,7 +734,7 @@ Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_cha
 									   last_buf[entries_per_clus - i].attr & RS_ATTR_LONG_NAME_MASK == RS_ATTR_LONG_NAME)
 									*last_buf[entries_per_clus - i++].name = 0xE5;
 								if (--i > 0)
-									BlkWrite(drive, &buf[(entries_per_clus - i) & -FAT32_ENTRIES_PER_BLK], 
+									BlkWrite(drive, &last_buf[(entries_per_clus - i) & -FAT32_ENTRIES_PER_BLK], 
 											 drive->data_area +
 											 last_dir_clus * drive->spc + (entries_per_clus - i) >> FAT32_ENTRIES_BITS,
 											 (i + FAT32_ENTRIES_PER_BLK - 1) >> FAT32_ENTRIES_BITS);
@@ -868,7 +868,7 @@ I64 FAT32FilesDel(CDrive *drive, U8 *cur_dir, U8 *files_find_mask, I64 fuf_flags
 							i--;
 							BlkWrite(drive, &buf[(cur_dir_entry - i) & -FAT32_ENTRIES_PER_BLK], 
 									 drive->data_area + cur_dir_clus * drive->spc + (cur_dir_entry - i) >> FAT32_ENTRIES_BITS, 
-									 (i + FAT32_ENTRIES_PER_BLK) >> FAT32_ENTRIES_BITS);
+									 cur_dir_entry >> FAT32_ENTRIES_BITS - (cur_dir_entry - i) >> FAT32_ENTRIES_BITS + 1);
 							if (i == cur_dir_entry && last_dir_clus != INVALID_CLUS)
 							{
 								i = 1;
@@ -876,7 +876,7 @@ I64 FAT32FilesDel(CDrive *drive, U8 *cur_dir, U8 *files_find_mask, I64 fuf_flags
 									   last_buf[entries_per_clus - i].attr & RS_ATTR_LONG_NAME_MASK == RS_ATTR_LONG_NAME)
 									*last_buf[entries_per_clus - i++].name = 0xE5;
 								if (--i > 0)
-									BlkWrite(drive, &buf[(entries_per_clus - i) & -FAT32_ENTRIES_PER_BLK], 
+									BlkWrite(drive, &last_buf[(entries_per_clus - i) & -FAT32_ENTRIES_PER_BLK], 
 											 drive->data_area +
 											 last_dir_clus * drive->spc + (entries_per_clus - i) >> FAT32_ENTRIES_BITS, 
 											 (i + FAT32_ENTRIES_PER_BLK - 1) >> FAT32_ENTRIES_BITS);
