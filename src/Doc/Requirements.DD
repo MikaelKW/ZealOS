@@ -14,11 +14,11 @@ $FG,5$Supported Hardware$FG$
 
 * Internal PC Speakers.
 
-* CD/DVD-ROMs (not SCSI), RedSea or ISO9660 file system.
+* CD/DVD-ROMs (not SCSI), RedSea or ISO9660 file system.  The $FG,2$BSD2-UEFI$FG$ install CD also starts from other drives and from USB sticks, see $LK,"Installing ZealOS",A="FI:::/Doc/Install.DD"$.  It needs 60 MB more RAM.
 
 * SATA hard drives. (SATA, mSATA, m.2)
 
-* SAS and SATA hard drives at $LK,"LSI SAS2 and SAS3 controllers",A="FI:::/Kernel/BlkDev/DiskSAS.ZC"$ (SAS 9200, 9207, 9210, 9211, 9300 and 9305 series).  $LK,"Mount",A="MN:Mount"$ also finds those connected while ZealOS runs.  To start ZealOS from these drives, the controller needs its own BIOS or UEFI driver.  The install CD needs a drive at an AHCI controller.
+* SAS and SATA hard drives at $LK,"LSI SAS2 and SAS3 controllers",A="FI:::/Kernel/BlkDev/DiskSAS.ZC"$ (SAS 9200, 9207, 9210, 9211, 9300 and 9305 series).  $LK,"Mount",A="MN:Mount"$ also finds those connected while ZealOS runs.  To start ZealOS from these drives, the controller needs its own BIOS or UEFI driver.
 
 * A few networking cards.
 
@@ -27,6 +27,6 @@ $FG,5$Unsupported Hardware$FG$
 
 * No sound cards.
 
-* No USB devices, except keyboard and mouse in legacy mode.  No, you can't use flash memory cards.
+* No USB devices, except keyboard and mouse in legacy mode.  No, you can't use flash memory cards, except to start the install CD from them.
 
 * No printers.
