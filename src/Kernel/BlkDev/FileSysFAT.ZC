@@ -894,6 +894,8 @@ I64 FAT32FilesDel(CDrive *drive, U8 *cur_dir, U8 *files_find_mask, I64 fuf_flags
 			{
 				last_dir_clus = cur_dir_clus;
 				cur_dir_clus = ClusNumNext(drive, cur_dir_clus, 1);
+				if (cur_dir_clus == INVALID_CLUS)
+					break; //No end mark, because the last clus is full.
 				tmp_buf	 = buf;
 				buf		 = last_buf;
 				last_buf = tmp_buf;
