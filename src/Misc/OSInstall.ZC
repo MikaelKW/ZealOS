@@ -112,6 +112,7 @@ U0 OSMerge(U8 dst_drv, U8 src_drv=':')
 	Del("B:/Misc/Clementine.TXT");	// they will instead be copied over from boot drive in OSMergeInner
 
 	Del("B:/Boot/Limine.CONF"); // Delete to make merge output ignore (copy) this, since it gets regenerated later
+	Del("B:/System/AutoComplete/ACDefs.DATA"); // Older CDs installed it damaged, and it isn't text to be merged: copy it.
 
 	DocMax;
 

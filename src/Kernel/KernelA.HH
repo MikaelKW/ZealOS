@@ -577,6 +577,8 @@ class CKernel
 	U8				sys_bootloader_id;
 	CVideoInfo		sys_framebuffer_list[VBE_MODES_NUM];
 	U64				sys_acpi_rsdp;
+	U64				sys_boot_image;
+	U64				sys_boot_image_size;
 };
 
 // Bootloader IDs

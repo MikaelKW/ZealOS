@@ -143,6 +143,8 @@ struct CKernel {
     uint8_t sys_bootloader_id;
 	struct CVideoInfo sys_framebuffer_list[VBE_MODES_NUM];
     uint64_t sys_acpi_rsdp;
+    uint64_t sys_boot_image;
+    uint64_t sys_boot_image_size;
 } __attribute__((packed));
 
 #define BL_ZEAL    0
@@ -181,6 +183,16 @@ static void hcf(void) {
 // the types handed to the kernel as usable
 static bool is_usable(uint64_t type) {
     return type == LIMINE_MEMMAP_USABLE || type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE || type == LIMINE_MEMMAP_EXECUTABLE_AND_MODULES;
+}
+
+static void mem_E820_add(struct CKernel *kernel, size_t *count, uint64_t base, uint64_t top, int type) {
+    if (base >= top || *count >= MEM_E820_ENTRIES_NUM - 1) {
+        return; // leave one to terminate, like KStart16
+    }
+    kernel->mem_E820[*count].base = (void *)base;
+    kernel->mem_E820[*count].len = top - base;
+    kernel->mem_E820[*count].type = type;
+    (*count)++;
 }
 
 // end of the usable memory contiguous from base, entries other than usable ones may overlap
@@ -292,7 +304,20 @@ void kmain(void) {
 
     printf("entry_point: 0x%X\n", entry_point);
 
-    if (module_kernel->media_type == LIMINE_MEDIA_TYPE_OPTICAL)
+    // An image of the whole live CD. The kernel uses it instead of the drive it was loaded from, which
+    // it may have no driver for, like a USB stick.
+    uint64_t image = 0, image_top = 0;
+    if (module_request.response->module_count > 1) {
+        struct limine_file *module_image = module_request.response->modules[1];
+
+        image = (uintptr_t)module_image->address - hhdm_request.response->offset;
+        image_top = align_up_u64(image + module_image->size, 0x1000);
+        kernel->sys_boot_image = image;
+        kernel->sys_boot_image_size = module_image->size;
+        printf("live CD image: 0x%X, %d bytes\n", image, module_image->size);
+    }
+
+    if (image || module_kernel->media_type == LIMINE_MEDIA_TYPE_OPTICAL)
         kernel->boot_src = BOOT_SRC_DVD;
     else if (module_kernel->media_type == LIMINE_MEDIA_TYPE_GENERIC)
         kernel->boot_src = BOOT_SRC_HDD;
@@ -328,11 +353,8 @@ void kmain(void) {
     kernel->mem_physical_space = 0;
 
     printf("memory map:\n");
-    size_t mem_count = memmap_request.response->entry_count;
-    if (mem_count > MEM_E820_ENTRIES_NUM - 1) {
-        mem_count = MEM_E820_ENTRIES_NUM - 1; // leave one to terminate, like KStart16
-    }
-    for (size_t i = 0; i < mem_count; i++) {
+    size_t mem_count = 0;
+    for (size_t i = 0; i < memmap_request.response->entry_count; i++) {
         struct limine_memmap_entry *entry = memmap_request.response->entries[i];
         int zeal_mem_type;
 
@@ -363,9 +385,18 @@ void kmain(void) {
                 break;
         }
 
-        kernel->mem_E820[i].base = (void *)entry->base;
-        kernel->mem_E820[i].len = entry->length;
-        kernel->mem_E820[i].type = zeal_mem_type;
+        uint64_t top = entry->base + entry->length;
+        if (zeal_mem_type == MEM_E820T_USABLE && entry->base < image_top && image < top) {
+            // the kernel must not use the memory of the image, the entry can also hold other modules
+            uint64_t hole = image > entry->base ? image : entry->base;
+            uint64_t hole_top = image_top < top ? image_top : top;
+
+            mem_E820_add(kernel, &mem_count, entry->base, hole, zeal_mem_type);
+            mem_E820_add(kernel, &mem_count, hole, hole_top, MEM_E820T_RESERVED);
+            mem_E820_add(kernel, &mem_count, hole_top, top, zeal_mem_type);
+        } else {
+            mem_E820_add(kernel, &mem_count, entry->base, top, zeal_mem_type);
+        }
 
         if (kernel->mem_physical_space < entry->base + entry->length) {
             kernel->mem_physical_space = entry->base + entry->length;
@@ -400,6 +431,9 @@ void kmain(void) {
     }
 
     memcpy(kernel->sys_disk_uuid, &module_kernel->gpt_disk_uuid, sizeof(kernel->sys_disk_uuid));
+    if (!kernel->sys_disk_uuid[0] && !kernel->sys_disk_uuid[1]) {
+        kernel->sys_disk_uuid[0] = module_kernel->mbr_disk_id; // no GPT, like the live CD
+    }
 
 	kernel->sys_boot_stack = BOOT_RAM_LIMIT;
 

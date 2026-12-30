@@ -491,14 +491,20 @@ Bool AHCIAtapiStartStop(CBlkDev *bd, Bool start)
 	CPortCmdTable	*cmd_table;
 	CFisH2D			*cmd_fis;
 	CAHCIPort		*port		= bd->ahci_port;
-	I64				 cmd_slot	= AHCIPortCmdSlotGet(bd->port_num);
-	CPortCmdHeader	*cmd_header	= AHCIPortActiveHeaderGet(bd->port_num, cmd_slot);
+	I64				 cmd_slot;
+	CPortCmdHeader	*cmd_header;
+
+	if (bd->RAM_disk)
+		return FALSE; //Live CD in memory
 
 	if (port->signature != AHCI_PxSIG_ATAPI)
 	{
 		SysErr("AHCI: Drive is not an ATAPI drive!\n");
 		throw('AHCI');	
 	}
+
+	cmd_slot	= AHCIPortCmdSlotGet(bd->port_num);
+	cmd_header	= AHCIPortActiveHeaderGet(bd->port_num, cmd_slot);
 
 	PCIBts(&cmd_header->desc, AHCI_CH_DESCf_A);
 
@@ -830,11 +836,19 @@ I64 AHCIAtapiBlksRead(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool lock=TRUE)
 	CPortCmdTable	*cmd_table;
 	CFisH2D			*cmd_fis;
 	CAHCIPort		*port = bd->ahci_port;
-	I64				 i, byte_count, buf_size, buf_size_tmp, prdt_len, cmd_slot = AHCIPortCmdSlotGet(bd->port_num);
-	CPortCmdHeader	*cmd_header = AHCIPortActiveHeaderGet(bd->port_num, cmd_slot);
+	I64				 i, byte_count, buf_size, buf_size_tmp, prdt_len, cmd_slot;
+	CPortCmdHeader	*cmd_header;
 	U8				*internal_buf, *internal_buf_tmp;
 	CAtapiReadCmd	 read_cmd;
 	Bool			 unlock;
+
+	if (bd->RAM_disk)
+	{//Live CD in memory
+		if (count < 1)
+			return 0;
+		MemCopy(buf, bd->RAM_disk + blk * DVD_BLK_SIZE, count * DVD_BLK_SIZE);
+		return count * DVD_BLK_SIZE;
+	}
 
 	if (port->signature != AHCI_PxSIG_ATAPI)
 	{
@@ -843,6 +857,9 @@ I64 AHCIAtapiBlksRead(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool lock=TRUE)
 	}
 	if (count < 1)
 		return 0;
+
+	cmd_slot   = AHCIPortCmdSlotGet(bd->port_num);
+	cmd_header = AHCIPortActiveHeaderGet(bd->port_num, cmd_slot);
 
 	if (lock)
 		unlock = BlkDevLock(bd);
@@ -1181,6 +1198,17 @@ Bool AHCIBootDVDProbeAll(CBlkDev *bd)
 
 	"______________________\n";
 
+	if (sys_boot_image)
+	{//The boot loader loaded the whole CD into memory. The drive can be anything, there may be no driver for it.
+		"Live CD is in memory at 0x%X, %d bytes\n", sys_boot_image, sys_boot_image_size;
+		"______________________\n";
+		bd->RAM_disk = sys_boot_image;
+		bd->max_blk	 = sys_boot_image_size >> BLK_SIZE_BITS - 1;
+		bd->port_num = -1;
+		Free(buf);
+		return TRUE;
+	}
+
 	for (i = 0; i < AHCI_MAX_PORTS; i++)
 	{
 		if (PCIBt(&blkdev.ahci_hba->ports_implemented, i))
@@ -1211,9 +1239,16 @@ Bool AHCIBootDVDProbeAll(CBlkDev *bd)
 
 					AHCIAtapiBlksRead(bd, buf, 0, 1, FALSE);
 
-					if (!MemCompare(buf + 568, sys_disk_uuid, 16))
+					if (sys_disk_uuid[1] && !MemCompare(buf + 568, sys_disk_uuid, 16))
 					{
 						"AHCI: Found sys_disk_uuid at BLK 0 byte 568 on Port %d\n", i;
+						"______________________\n";
+						return TRUE;
+					}
+
+					if (sys_disk_uuid[0] && !sys_disk_uuid[1] && buf(U32 *)[440 / 4] == sys_disk_uuid[0])
+					{//No GPT: ZealBooter puts the disk ID of the MBR there.
+						"AHCI: Found MBR disk ID at BLK 0 byte 440 on Port %d\n", i;
 						"______________________\n";
 						return TRUE;
 					}
@@ -1234,21 +1269,25 @@ Bool AHCIBootDVDProbeAll(CBlkDev *bd)
 }
 
 Bool AHCIAtapiRBlks(CDrive *drive, U8 *buf, I64 blk, I64 count)
-{
+{//Also reads blocks before and after, for the cache. The first piece starts up to max_reads before blk, others right at blk.
 	CBlkDev	*bd			= drive->bd;
-	I64		 spc		= bd->blk_size >> BLK_SIZE_BITS, n, blk2,
-			 l2			= bd->max_reads << 1 + spc << 1;
-	U8		*dvd_buf;//	= MAlloc(l2 << BLK_SIZE_BITS);
+	I64		 spc		= bd->blk_size >> BLK_SIZE_BITS, n, m, blk2, l2,
+			 max_l2		= bd->max_reads << 1 + spc << 1,
+			 before		= bd->max_reads;
+	U8		*dvd_buf;
 
-	if (bd->type == BDT_ATAPI)
+	if (bd->type != BDT_ATAPI)
+		return FALSE;
+
+	dvd_buf	= MAlloc(max_l2 << BLK_SIZE_BITS);
+	while (count > 0)
 	{
-		dvd_buf	= MAlloc(l2 << BLK_SIZE_BITS);
-
-		if (blk <= bd->max_reads)
+		if (blk <= before)
 			blk2 = 0;
 		else
-			blk2 = FloorU64(blk - bd->max_reads, spc);
+			blk2 = FloorU64(blk - before, spc);
 
+		l2 = max_l2;
 		if (blk2 + l2 > drive->size + drive->drv_offset)
 			l2 = drive->size + drive->drv_offset - blk2;
 
@@ -1260,12 +1299,14 @@ Bool AHCIAtapiRBlks(CDrive *drive, U8 *buf, I64 blk, I64 count)
 		if (bd->flags & BDF_READ_CACHE)
 			DiskCacheAdd(drive, dvd_buf, blk2, n * spc);
 
-		MemCopy(buf, dvd_buf + (blk - blk2) << BLK_SIZE_BITS, count << BLK_SIZE_BITS);
-		Free(dvd_buf);
-
+		m = MinI64(count, blk2 + l2 - blk); //dvd_buf doesn't hold more
+		MemCopy(buf, dvd_buf + (blk - blk2) << BLK_SIZE_BITS, m << BLK_SIZE_BITS);
+		buf	  += m << BLK_SIZE_BITS;
+		blk	  += m;
+		count -= m;
+		before = 0;
 	}
-	else
-		return FALSE;
+	Free(dvd_buf);
 
 	return TRUE;
 }

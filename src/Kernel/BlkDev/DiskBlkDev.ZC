@@ -122,7 +122,11 @@ Bool BlkDevInit(CBlkDev *bd)
 				if (bd->max_reads < 128)
 					bd->max_reads = 128;
 				bd->max_writes = 0xFFFF * 4;
-				if (res = AHCIAtaInit(bd))
+				if (bd->RAM_disk) //$LK,"AHCIBootDVDProbeAll",A="MN:AHCIBootDVDProbeAll"$
+					res = TRUE;
+				else
+					res = AHCIAtaInit(bd);
+				if (res)
 					drive->size = bd->max_blk + 1;
 				break;
 		}

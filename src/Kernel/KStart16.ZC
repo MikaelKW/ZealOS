@@ -69,6 +69,10 @@ SYS_FRAMEBUFFER_LIST::	DU8	sizeof(CVideoInfo) * VBE_MODES_NUM	DUP(0);
 
 SYS_ACPI_RSDP::			DU64	0;
 
+//Live CD in memory, see $LK,"AHCIBootDVDProbeAll",A="MN:AHCIBootDVDProbeAll"$. (Values passed from ZealBooter.)
+SYS_BOOT_IMAGE::		DU64	0;
+SYS_BOOT_IMAGE_SIZE::	DU64	0;
+
 #assert $$ - SYS_KERNEL == sizeof(CKernel) - sizeof(CZXE)
 
 REQUESTED_SCREEN_WIDTH:		DU16	1024;

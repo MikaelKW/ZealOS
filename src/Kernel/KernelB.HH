@@ -26,6 +26,8 @@ _extern MEM_BOOT_BASE				U32 mem_boot_base;
 _extern SYS_BOOT_BLK				U32 sys_boot_blk;
 _extern SYS_BOOT_PATCH_TABLE_BASE	U32 sys_boot_patch_table_base;
 _extern SYS_BOOT_SRC				U32 sys_boot_src;
+_extern SYS_BOOT_IMAGE				U8 *sys_boot_image; //Live CD in memory, NULL: none
+_extern SYS_BOOT_IMAGE_SIZE			U64 sys_boot_image_size;
 _extern SYS_RUN_LEVEL				U32 sys_run_level;
 
 #help_index "Call"

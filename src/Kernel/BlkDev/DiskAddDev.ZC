@@ -244,8 +244,8 @@ U0 BlkDevsInitAll()
 	"\nAHCIInit;\n";
 	AHCIInit;
 
-	if (!blkdev.ahci_hba && SASInit)
-		blkdev.ahci_hba = CAlloc(sizeof(CAHCIHba)); //Only SAS disks. This stands for a controller without ports.
+	if (!blkdev.ahci_hba && (SASInit || sys_boot_image))
+		blkdev.ahci_hba = CAlloc(sizeof(CAHCIHba)); //Only SAS disks, or only the live CD in memory. This stands for a controller without ports.
 	if (!blkdev.ahci_hba)
 	{
 		"\nZealOS requires AHCI or a supported SAS controller with a disk.\n\n"
