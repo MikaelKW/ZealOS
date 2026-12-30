@@ -3825,14 +3825,14 @@ U0 Ext2DxDrop(CExt2Dir *d)
 		d->kind[i] = EXT2_DIR_BLK_NAMES;
 		b = d->buf + i * info->blk_size;
 		tail = b + info->blk_size - sizeof(CExt4DirTail);
-		if (info->csum && (tail->inode || tail->rec_len != sizeof(CExt4DirTail) || tail->name_len ||
-				tail->file_type != EXT4_FT_DIR_CSUM))
+		for (pos = 0; pos < info->blk_size; pos += de->rec_len)
 		{
-			for (pos = 0; pos < info->blk_size; pos += de->rec_len)
-			{
-				de = b + pos;
-				last = pos;
-			}
+			de = b + pos;
+			last = pos;
+		}
+		//A tail is a record of its own. In the index, Linux can leave bytes of an old one behind.
+		if (info->csum && (last != Ext2DirRoom(info) || tail->inode || tail->name_len || tail->file_type != EXT4_FT_DIR_CSUM))
+		{
 			used = 8;
 			if (de->inode)
 				used += (Ext2DirNameLen(d->drive, de) + 3) & ~3;
