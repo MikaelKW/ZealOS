@@ -118,13 +118,24 @@ sudo mv "$TMPMOUNT/Tmp/DVDKernel.ZXE" "$TMPISODIR/Boot/Kernel.ZXE"
 sudo rm -f "$TMPISODIR/Tmp/DVDKernel.ZXE"
 umount_tempdisk
 
-# ZealOS only boots off optical media, but the GPT stays, as the kernel
-# finds the disc it booted from by its disk GUID.
-xorriso -as mkisofs -R -r -J -b Boot/Limine-BIOS-CD.BIN \
-        -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-        -apm-block-size 2048 --efi-boot Boot/Limine-UEFI-CD.BIN \
-        -efi-boot-part --efi-boot-image --protective-msdos-label \
-        "$TMPISODIR" -o ZealOS-limine.iso
+make_limine_iso() {
+	xorriso -as mkisofs -R -r -J -b Boot/Limine-BIOS-CD.BIN \
+		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
+		-apm-block-size 2048 --efi-boot Boot/Limine-UEFI-CD.BIN \
+		-efi-boot-part --efi-boot-image --protective-msdos-label \
+		-hide-joliet LiveCD.ISO "$TMPISODIR" -o "$1"
+}
+
+# Limine loads LiveCD.ISO, an image of the whole CD, into memory, and ZealOS starts from there.
+# So the CD also works in drives that ZealOS has no driver for, and on USB sticks. ZealOS uses the
+# Joliet names, so it doesn't see this file, and doesn't copy it when it is installed.
+make_limine_iso "$TMPDIR/LiveCD.ISO"
+sudo mv "$TMPDIR/LiveCD.ISO" "$TMPISODIR/Boot/LiveCD.ISO"
+make_limine_iso ZealOS-limine.iso
+
+# Boot code for BIOS PCs that start the ISO from a USB stick. This replaces the GPT by an MBR.
+make -C limine-binary limine
+./limine-binary/limine bios-install ZealOS-limine.iso
 
 if [ "$TESTING" = true ]; then
 	if [ ! -d "edk2-ovmf-bins" ]; then
