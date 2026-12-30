@@ -172,7 +172,7 @@ Bool FATNameTo(U8 *dst, U8 *src)
 	i = 8;
 	if (*src == '.')
 		src++;
-	while (*src)
+	while (*src && i < 11)
 		if (*src != '.')
 			dst[i++] = ToUpper(*src++);
 		else
@@ -232,8 +232,8 @@ U8 fat_long_name_map[13] =
 };
 
 Bool DirLongNameFill(CDirEntry *tmpde, CFAT32DirEntryLong *de, I64 *xsum)
-{
-	I64 i;
+{//Each entry holds 13 chars. A name that is too long for ZealOS is cut off.
+	I64 i, j;
 	U8 *ptr = de;
 
 	if (de->ord & 0x40)
@@ -247,20 +247,11 @@ Bool DirLongNameFill(CDirEntry *tmpde, CFAT32DirEntryLong *de, I64 *xsum)
 		*xsum = 0;
 		return FALSE;
 	}
-	switch (de->ord & 0x3F)
-	{
-		case 1:
-			for (i = 0; i < 13; i++)
-				if (!(tmpde->name[i] = ptr[fat_long_name_map[i]]))
-					return TRUE;
-			break;
-
-		case 2:
-			for (i = 0; i < 12; i++)
-				if (!(tmpde->name[i + 13] = ptr[fat_long_name_map[i]]))
-					return TRUE;
-			break;
-	}
+	j = (de->ord & 0x3F - 1) * 13;
+	if (j >= 0)
+		for (i = 0; i < 13 && j < CDIR_FILENAME_LEN - 1; i++)
+			if (!(tmpde->name[j++] = ptr[fat_long_name_map[i]]))
+				break;
 
 	return TRUE;
 }
@@ -282,8 +273,8 @@ Bool FAT32CDirFill(CDirEntry *tmpde, CFAT32DirEntry *de, CDate _local_time_offse
 }
 
 Bool FAT32DirFill(CFAT32DirEntry *de, CDirEntry *tmpde, I64 *_de_count, CDate _local_time_offset)
-{//Fill up to 3 entries and store count of entries.
-	I64					 de_count = 0, i, l, xsum, ord;
+{//Fill up to 4 entries and store count of entries.
+	I64					 de_count = 0, i, j, l, xsum, ord;
 	U8					*ptr, dname[16];
 	CFAT32DirEntryLong	*ld = de;
 	Bool				 res;
@@ -293,35 +284,25 @@ Bool FAT32DirFill(CFAT32DirEntry *de, CDirEntry *tmpde, I64 *_de_count, CDate _l
 	FATFromName(dname, de->name);
 	if (StrCompare(dname, tmpde->name))
 	{
-		ord = 0x41;
 		xsum = FATNameXSum(de->name);
-		if ((l = StrLen(tmpde->name)) > 13)
-		{
+		l = StrLen(tmpde->name);
+		for (ord = (l + 12) / 13; ord > 0; ord--)
+		{//The last part of the name comes first.
 			ptr = &ld[de_count];
 			MemSet(ptr, 0, sizeof(CFAT32DirEntryLong));
 			ld[de_count].attr = RS_ATTR_LONG_NAME;
 			ld[de_count].xsum = xsum;
-			ld[de_count].ord  = 0x42;
-			for (i = 13; i < l; i++)
-				ptr[fat_long_name_map[i - 13]] = tmpde->name[i];
-			i++;
-			for (; i < 26; i++)
-				ptr[fat_long_name_map[i - 13]](U16) = 0xFFFF;
-			ord = 1;
-			l = 13;
+			ld[de_count].ord  = ord;
+			if (!de_count)
+				ld[de_count].ord |= 0x40;
+			j = (ord - 1) * 13;
+			for (i = 0; i < 13; i++, j++)
+				if (j < l)
+					ptr[fat_long_name_map[i]] = tmpde->name[j];
+				else if (j > l)
+					ptr[fat_long_name_map[i]](U16) = 0xFFFF;
 			de_count++;
 		}
-		ptr = &de[de_count];
-		MemSet(ptr, 0, sizeof(CFAT32DirEntryLong));
-		ld[de_count].attr = RS_ATTR_LONG_NAME;
-		ld[de_count].xsum = xsum;
-		ld[de_count].ord  = ord;
-		for (i = 0; i < l; i++)
-			ptr[fat_long_name_map[i]] = tmpde->name[i];
-		i++;
-		for (; i < 13; i++)
-			ptr[fat_long_name_map[i]](U16) = 0xFFFF;
-		de_count++;
 		MemSet(&de[de_count], 0, sizeof(CFAT32DirEntry));
 		res = FATNameTo(de[de_count].name, tmpde->name);
 	}
@@ -675,7 +656,7 @@ I64 FAT32AllocContiguousClus(CDrive *drive, I64 count)
 Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_chain)
 {
 //See $LK,"::/Doc/CutCorners.DD"$.
-	CFAT32DirEntry	*buf, *last_buf, *tmp_buf, de[3];
+	CFAT32DirEntry	*buf, *last_buf, *tmp_buf, de[4];
 	I64				 i, attr, avail_count, de_count, c, cur_dir_entry,
 					 entries_per_clus, cur_dir_clus, xsum = 0, last_dir_clus = INVALID_CLUS;
 	U8				 ch;
