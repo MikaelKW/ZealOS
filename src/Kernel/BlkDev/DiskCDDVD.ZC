@@ -187,7 +187,7 @@ U0 DVDImageWrite(U8 dvd_drive_let, U8 *in_name=NULL, I64 media_type=MT_DVD)
 	}
 	count = (FSize(f) + BLK_SIZE - 1) >> BLK_SIZE_BITS;
 	FClose(f);
-	if (bd->type != BDT_ATAPI)
+	if (bd->type != BDT_ATAPI || bd->RAM_disk)
 		throw('BlkDev');
 	bd2 = Letter2BlkDev(*in_name2);
 	while (bd2->lock_fwding)

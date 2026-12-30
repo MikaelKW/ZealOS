@@ -276,7 +276,7 @@ U0 DiskChange(U8 drv_let=0)
 		BlkDevInit(bd);
 	else if (bd->flags & BDF_REMOVABLE)
 	{
-		if (bd->type == BDT_ATAPI)
+		if (bd->type == BDT_ATAPI && !bd->RAM_disk)
 			AHCIAtaInit(bd); //TODO: This is a kludge for QEMU?
 		DiskCacheInvalidate(drive);
 	}
@@ -395,6 +395,8 @@ U0 DriveRep()
 				"SATA Port: %02d", bd->port_num;
 			else if (bd->sas_disk)
 				"SAS Port: %d", bd->port_num;
+			else if (bd->type == BDT_ATAPI && bd->RAM_disk)
+				"In memory";
 			'\n';
 
 			if (st = DriveModelNum(drv_let))

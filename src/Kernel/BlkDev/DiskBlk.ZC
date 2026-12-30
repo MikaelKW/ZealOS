@@ -67,7 +67,10 @@ Bool BlkRead(CDrive *drive, U8 *buf, I64 blk, I64 count)
 					res = AHCIAtaRBlks(drive, buf, blk, count);
 					break;
 				case BDT_ATAPI:
-					res = AHCIAtapiRBlks(drive, buf, blk, count);
+					if (bd->RAM_disk)
+						MemCopy(buf, bd->RAM_disk + blk << BLK_SIZE_BITS, count << BLK_SIZE_BITS);
+					else
+						res = AHCIAtapiRBlks(drive, buf, blk, count);
 					break;
 			}
 			bd->last_time = tS;

@@ -194,7 +194,7 @@ U0 KMain()
 	if (blkdev.dvd_boot_is_good)
 	{
 		bd = Letter2BlkDev(':');
-		if (bd->type == BDT_ATAPI)
+		if (bd->type == BDT_ATAPI && !bd->RAM_disk)
 			blkdev.ins_port = bd->port_num;
 	}
 	LBts(&sys_run_level, RLf_BLKDEV);
