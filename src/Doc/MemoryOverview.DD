@@ -39,7 +39,7 @@ $FG,2$ 0x$TX,"0124000000",D="DD_UNCACHED_ALIAS"$- 0x$TX,"0223FFFFFF",D="DD_MAPPE
 $ID,2$Uncached alias of first 4Gig.  (For 32-bit device access.)
 $ID,-2$
 $FG,2$						 - 0x$TX,"0223FFFFFF",D="DD_MAPPED_SPACE_END"$$FG$
-$ID,2$64-bit devices are alloced with $LK,"Mem64DevAlloc",A="MN:Mem64DevAlloc"$() counting backward$WW,0$.
+$ID,2$64-bit devices are alloced with $LK,"Mem64DevAlloc",A="MN:Mem64DevAlloc"$() counting backward, in the 16Gig between the physical memory and the uncached alias$WW,0$.
 $ID,-2$
 
 

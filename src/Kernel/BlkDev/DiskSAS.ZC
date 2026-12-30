@@ -866,13 +866,14 @@ U0 SASDisksUpdate()
 }
 
 U8 *SASRegsMap(I64 addr)
-{//Where we can access the registers. UEFI often puts them above 4 GiB, where nothing is mapped.
+{//Where we can access the registers. UEFI often puts them above 4 GiB, where nothing is mapped. NULL: no addresses left.
 	I64	 pages1Gig = 1, *pte;
 	U8	*res;
 
 	if (addr < 1 << 32)
 		return dev.uncached_alias + addr;
-	res  = Mem64DevAlloc(&pages1Gig);
+	if (!(res = Mem64DevAlloc(&pages1Gig)))
+		return NULL;
 	pte  = MemPageTable(res);
 	*pte = 0x197 + addr & ~(mem_page_size - 1); //See $LK,"UncachedAliasAlloc",A="MN:UncachedAliasAlloc"$().
 	InvalidatePage(res);
@@ -884,6 +885,7 @@ U0 SASCtrlAdd(I64 bdf, I64 id)
 {//Start a controller and look for its disks. The caller has the lock.
 	CSASCtrl	*sas, **last = &sas_ctrls;
 	I64			 i, bar, port_base = SAS_PORT_BASE;
+	U8			*regs;
 
 	while (*last)
 	{
@@ -902,13 +904,18 @@ U0 SASCtrlAdd(I64 bdf, I64 id)
 		"SAS: The BIOS gave its registers no address.\n";
 		return;
 	}
+	if (!(regs = SASRegsMap(bar & ~0xF)))
+	{
+		"SAS: Too many controllers.\n";
+		return;
+	}
 	//Memory access and bus mastering on.
 	PCIWriteU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND,
 				PCIReadU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND) | 6);
 
 	//The controller gets 32-bit addresses of these. The code heap is there.
 	sas					= CAllocAligned(sizeof(CSASCtrl), 16, sys_task->code_heap);
-	sas->regs			= SASRegsMap(bar & ~0xF);
+	sas->regs			= regs;
 	sas->pci_id			= id;
 	sas->req_frames		= CAllocAligned(SAS_REQ_FRAMES_SIZE, 16, sys_task->code_heap);
 	sas->reply_frames	= CAllocAligned(SAS_FREE_QUEUE_DEPTH * SAS_REPLY_SIZE, 16, sys_task->code_heap);
