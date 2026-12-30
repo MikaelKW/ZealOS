@@ -163,7 +163,12 @@ U0 KMain()
 	TimerInit;
 
 	if (MemBIOSTotal < ToI64 (0.95 * MEM_MIN_MEG * 0x100000) )
-		RawPrint(4000, "!!! Requires $TX,"256Meg",D="DD_MEM_MIN_MEG"$ of RAM Memory !!!");
+	{
+		if (sys_boot_image)
+			RawPrint(4000, "!!! Not enough memory for the live CD in memory. Try the second entry of the boot menu !!!");
+		else
+			RawPrint(4000, "!!! Requires $TX,"256Meg",D="DD_MEM_MIN_MEG"$ of RAM Memory !!!");
+	}
 
 	"IntPICInit;\n";
 	IntPICInit;
