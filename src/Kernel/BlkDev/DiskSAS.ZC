@@ -707,7 +707,7 @@ I64 SASCmd(CSASDisk *disk, U8 *cdb, I64 cdb_size, U8 *buf, I64 size, Bool write,
 }
 
 I64 SASDiskRW(CSASDisk *disk, U8 *buf, I64 blk, I64 count, Bool write)
-{//Read or write up to SAS_MAX_BLKS blocks. Returns 0 or the error.
+{//Read or write up to SAS_MAX_BLKS, but counted in blocks of the disk. Returns 0 or the error.
 	U8 cdb[16];
 
 	MemSet(cdb, 0, 16);
@@ -718,7 +718,7 @@ I64 SASDiskRW(CSASDisk *disk, U8 *buf, I64 blk, I64 count, Bool write)
 			cdb[0] = SCSI_WRITE_10;
 		*(cdb + 2)(U32 *) = EndianU32(blk);
 		*(cdb + 7)(U16 *) = EndianU16(count);
-		return SASCmd(disk, cdb, 10, buf, count << BLK_SIZE_BITS, write);
+		return SASCmd(disk, cdb, 10, buf, count * disk->blk_size, write);
 	}
 	cdb[0] = SCSI_READ_16;
 	if (write)
@@ -726,7 +726,7 @@ I64 SASDiskRW(CSASDisk *disk, U8 *buf, I64 blk, I64 count, Bool write)
 	*(cdb + 2)(U64 *)  = EndianU64(blk);
 	*(cdb + 10)(U32 *) = EndianU32(count);
 
-	return SASCmd(disk, cdb, 16, buf, count << BLK_SIZE_BITS, write);
+	return SASCmd(disk, cdb, 16, buf, count * disk->blk_size, write);
 }
 
 U0 SASDiskIdentify(CSASDisk *disk)
@@ -777,8 +777,8 @@ U0 SASDiskIdentify(CSASDisk *disk)
 }
 
 Bool SASDiskIsUsable(CSASDisk *disk)
-{//ZealOS needs blocks of 512 bytes. Disks from storage systems often have 520.
-	return disk->handle && !disk->scsi_type && !disk->err && disk->blks && disk->blk_size == BLK_SIZE;
+{//Disks from storage systems often have blocks of 520 bytes, which ZealOS can't use.
+	return disk->handle && !disk->scsi_type && !disk->err && disk->blks && DiskBlkSizeIsUsable(disk->blk_size);
 }
 
 U0 SASDiskRep(CSASDisk *disk)
@@ -794,7 +794,7 @@ U0 SASDiskRep(CSASDisk *disk)
 		" (not a disk)";
 	else if (disk->err)
 		" (error %06X)", disk->err;
-	else if (disk->blk_size != BLK_SIZE)
+	else if (!DiskBlkSizeIsUsable(disk->blk_size))
 		" (blocks of %d bytes, not supported)", disk->blk_size;
 }
 
@@ -999,7 +999,8 @@ U0 SASPortInit(CBlkDev *bd, I64 port_num)
 	}
 	bd->sas_disk = disk;
 	bd->port_num = port_num;
-	bd->max_blk	 = disk->blks - 1;
+	bd->blk_size = disk->blk_size;
+	bd->max_blk	 = disk->blks * disk->blk_size >> BLK_SIZE_BITS - 1;
 
 	//Name and serial number go where those of ATA disks are, for $LK,"DriveRep",A="MN:DriveRep"$() and others.
 	Free(bd->dev_id_record);
@@ -1012,14 +1013,15 @@ U0 SASPortInit(CBlkDev *bd, I64 port_num)
 	ATAIdTextSet(bd->dev_id_record + 10, disk->serial, 10);
 }
 
-I64 SASBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
-{//Read or write any number of blocks. Returns the number of bytes. Throws 'SAS' if it fails.
-	I64 n, err, res = 0;
+I64 SASWholeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. They must be whole blocks of the disk. Returns the number of bytes. Throws 'SAS' if it fails.
+	CSASDisk	*disk = bd->sas_disk;
+	I64			 n, err, res = 0, unit = disk->blk_size >> BLK_SIZE_BITS;
 
 	while (count > 0)
 	{
 		n = MinI64(count, SAS_MAX_BLKS);
-		if (err = SASDiskRW(bd->sas_disk, buf, blk, n, write))
+		if (err = SASDiskRW(disk, buf, blk / unit, n / unit, write))
 		{
 			SysErr("SAS: Port %d: Error %06X at block %d\n", bd->port_num, err, blk);
 			throw('SAS');
@@ -1031,6 +1033,28 @@ I64 SASBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
 	}
 	if (!write)
 		blkdev.read_count += res >> BLK_SIZE_BITS;
+
+	return res;
+}
+
+I64 SASBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. Returns the number of bytes. Throws 'SAS' if it fails.
+	I64		res, unit = bd->blk_size >> BLK_SIZE_BITS;
+	Bool	unlock;
+
+	if (!(blk % unit) && !(count % unit))
+		return SASWholeBlksRW(bd, buf, blk, count, write);
+
+	unlock = SASLock(bd->sas_disk->ctrl);
+	try
+	{
+		res = DiskPartBlksRW(bd, buf, blk, count, write, &SASWholeBlksRW);
+		if (unlock)
+			SASUnlock;
+	}
+	catch
+		if (unlock)
+			SASUnlock;
 
 	return res;
 }

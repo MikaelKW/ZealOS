@@ -229,10 +229,10 @@ Bool NVMeStart(CNVMeCtrl *ctrl)
 }
 
 I64 NVMeDiskCmd(CNVMeDisk *disk, I64 opcode, U8 *buf=NULL, I64 blk=0, I64 count=0, F64 seconds=30)
-{//Command to a drive, again if there is a reason to. Returns 0 or the error, see $LK,"NVMeCmdOnce",A="MN:NVMeCmdOnce"$().
+{//Command to a drive, again if there is a reason to. Counts in blocks of the drive. Returns 0 or the error, see $LK,"NVMeCmdOnce",A="MN:NVMeCmdOnce"$().
 	CNVMeCtrl	*ctrl = disk->ctrl;
 	CNVMeCmd	 cmd;
-	I64			 i, addr, size = count << BLK_SIZE_BITS, res, tries = 0;
+	I64			 i, addr, size = count * disk->blk_size, res, tries = 0;
 	Bool		 unlock = NVMeLock(&ctrl->lock), again = TRUE, break_unlock = BreakLock;
 
 	MemSet(&cmd, 0, sizeof(CNVMeCmd));
@@ -332,8 +332,8 @@ U0 NVMeDisksFind(CNVMeCtrl *ctrl)
 }
 
 Bool NVMeDiskIsUsable(CNVMeDisk *disk)
-{//ZealOS needs blocks of 512 bytes.
-	return !disk->ctrl->is_gone && disk->blk_size == BLK_SIZE && !disk->meta_size;
+{
+	return !disk->ctrl->is_gone && DiskBlkSizeIsUsable(disk->blk_size) && !disk->meta_size;
 }
 
 U0 NVMeDiskRep(CNVMeDisk *disk)
@@ -484,7 +484,8 @@ U0 NVMePortInit(CBlkDev *bd, I64 port_num)
 	}
 	bd->nvme_disk	= disk;
 	bd->port_num	= port_num;
-	bd->max_blk		= disk->blks - 1;
+	bd->blk_size	= disk->blk_size;
+	bd->max_blk		= disk->blks * disk->blk_size >> BLK_SIZE_BITS - 1;
 
 	//Name and serial number go where those of ATA disks are, for $LK,"DriveRep",A="MN:DriveRep"$() and others.
 	Free(bd->dev_id_record);
@@ -493,11 +494,11 @@ U0 NVMePortInit(CBlkDev *bd, I64 port_num)
 	ATAIdTextSet(bd->dev_id_record + 10, disk->ctrl->serial, 10);
 }
 
-I64 NVMeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
-{//Read or write any number of blocks. Returns the number of bytes. Throws 'NVMe' if it fails.
+I64 NVMeWholeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. They must be whole blocks of the drive. Returns the number of bytes. Throws 'NVMe' if it fails.
 	CNVMeDisk	*disk = bd->nvme_disk;
 	U8			*buf2 = NULL, *data;
-	I64			 n, err, opcode = NVME_CMD_READ, res = 0;
+	I64			 n, err, opcode = NVME_CMD_READ, res = 0, unit = disk->blk_size >> BLK_SIZE_BITS;
 
 	if (write)
 		opcode = NVME_CMD_WRITE;
@@ -513,7 +514,7 @@ I64 NVMeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
 			if (write)
 				MemCopy(buf2, buf, n << BLK_SIZE_BITS);
 		}
-		if (err = NVMeDiskCmd(disk, opcode, data, blk, n))
+		if (err = NVMeDiskCmd(disk, opcode, data, blk / unit, n / unit))
 		{
 			Free(buf2);
 			SysErr("NVMe: Port %d: Error %04X at block %d\n", bd->port_num, err, blk);
@@ -529,6 +530,29 @@ I64 NVMeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
 	Free(buf2);
 	if (!write)
 		blkdev.read_count += res >> BLK_SIZE_BITS;
+
+	return res;
+}
+
+I64 NVMeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. Returns the number of bytes. Throws 'NVMe' if it fails.
+	CNVMeLock	*lock = &bd->nvme_disk->ctrl->lock;
+	I64			 res, unit = bd->blk_size >> BLK_SIZE_BITS;
+	Bool		 unlock;
+
+	if (!(blk % unit) && !(count % unit))
+		return NVMeWholeBlksRW(bd, buf, blk, count, write);
+
+	unlock = NVMeLock(lock);
+	try
+	{
+		res = DiskPartBlksRW(bd, buf, blk, count, write, &NVMeWholeBlksRW);
+		if (unlock)
+			NVMeUnlock(lock);
+	}
+	catch
+		if (unlock)
+			NVMeUnlock(lock);
 
 	return res;
 }

@@ -1,6 +1,7 @@
 #exe {Cd(__DIR__);};
 #include "DiskStrA"
 #include "DiskCache"
+#include "DiskBlkSize"
 #include "DiskSAS"
 #include "DiskNVMe"
 #include "DiskAHCI"
