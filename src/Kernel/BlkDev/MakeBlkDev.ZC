@@ -2,6 +2,7 @@
 #include "DiskStrA"
 #include "DiskCache"
 #include "DiskSAS"
+#include "DiskNVMe"
 #include "DiskAHCI"
 #include "DiskATAId"
 #include "DiskBlkDev"

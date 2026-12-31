@@ -3739,6 +3739,152 @@ public class CSASCtrl
 	U8			 replies[SAS_TAGS_NUM * SAS_REPLY_SIZE];
 };
 
+//NVMe drives, see $LK,"::/Kernel/BlkDev/DiskNVMe.ZC"$
+#define PCISC_NVME		0x8
+#define PCIP_NVME		0x2
+
+//Registers
+#define NVMER_CAPS				0x00
+#define NVMER_INT_MASK			0x0C
+#define NVMER_CONFIG			0x14
+#define NVMER_STATUS			0x1C
+#define NVMER_ADMIN_SIZES		0x24
+#define NVMER_ADMIN_CMDS		0x28
+#define NVMER_ADMIN_REPLIES		0x30
+#define NVMER_DOORBELLS			0x1000
+
+#define NVME_CONFIG				0x460000 //Sizes of commands and answers: 2^6 and 2^4 bytes. Pages of 4 KiB.
+#define NVME_CONFIGF_ENABLE		1
+#define NVME_CONFIGF_ALL_SETS	0x60
+#define NVME_STATUSF_READY		1
+#define NVME_STATUSF_FATAL		2
+
+//Our sizes
+#define NVME_PAGE_SIZE		4096
+#define NVME_QUEUES_NUM		2
+#define NVME_QUEUE_SIZE		16
+#define NVME_MAX_BLKS		1024	//In one command
+#define NVME_DISKS_MAX		16		//At each controller
+#define NVME_SERIAL_SIZE	21
+#define NVME_PORT_BASE		1000	//CBlkDev.port_num of the first NVMe drive
+#define NVME_QUICK_SECONDS	0.0005
+
+//Commands to the controller
+#define NVME_ADMIN_CMDS_NEW		0x01
+#define NVME_ADMIN_REPLIES_NEW	0x05
+#define NVME_ADMIN_IDENTIFY		0x06
+#define NVME_ADMIN_FEATURE_SET	0x09
+
+#define NVME_INFO_DISK			0
+#define NVME_INFO_CTRL			1
+#define NVME_INFO_DISK_IDS		2
+#define NVME_FEATURE_QUEUES_NUM	7
+
+//Commands to a drive
+#define NVME_CMD_FLUSH		0
+#define NVME_CMD_WRITE		1
+#define NVME_CMD_READ		2
+
+//Errors. Smaller numbers are from the drive.
+#define NVME_ERRF_FINAL		0x4000	//Trying again does not help.
+#define NVME_ERR_TIMEOUT	0x10000
+#define NVME_ERR_GONE		0x20000
+
+class CNVMeCmd
+{
+	U8	opcode, flags;
+	U16	id;
+	U32	disk_id;
+	U64	reserved, meta_addr,
+		addr,	//First page
+		addr2;	//Second page, or list of the others
+	U32	args[6];
+};
+
+class CNVMeReply
+{
+	U32	result, reserved;
+	U16	cmd_idx, queue_num, id,
+		status; //Bit 0 changes with each round.
+};
+
+class CNVMeCtrlInfo
+{
+	U16	vendor, sub_vendor;
+	U8	serial[20], model[40], firmware[8], reserved[5],
+		max_size, //In one command: 2^max_size pages, 0: no limit
+		reserved2[438];
+	U32	disk_ids_num;
+};
+
+class CNVMeFormat
+{
+	U16	meta_size;
+	U8	blk_bits, performance;
+};
+
+class CNVMeDiskInfo
+{
+	U64			blks, blks_max, blks_used;
+	U8			features, formats_num, format, reserved[101];
+	CNVMeFormat	formats[64];
+};
+
+class CNVMeLock
+{
+	I64		 locked;
+	CTask	*owning_task;
+};
+
+class CNVMeQueue
+{
+	CNVMeCmd	*cmds;
+	CNVMeReply	*replies;
+	U32			*cmd_doorbell,
+				*reply_doorbell;
+	I64			 cmd_idx,
+				 reply_idx,
+				 old_phase;
+	U16			 last_id;
+};
+
+extern class CNVMeCtrl;
+
+public class CNVMeDisk
+{
+	CNVMeCtrl	*ctrl;
+	I64			 id, //"Namespace"
+				 blks,
+				 blk_size,
+				 meta_size;
+};
+
+public class CNVMeCtrl
+{
+	CNVMeCtrl	*next;
+	U8			*regs;
+	I64			 bdf,			//Place on the PCI bus
+				 port_base,		//CBlkDev.port_num of its first drive
+				 doorbell_size,
+				 queue_size,
+				 max_blks,
+				 disk_ids_num,
+				 disks_num;
+	F64			 ready_seconds;
+	Bool		 is_known,
+				 is_running,
+				 is_busy,		//With a command. If it still is before the next one, it has to be reset.
+				 is_gone;
+	CNVMeLock	 lock;
+	U8			*buf;
+	U64			*pages;
+	CNVMeQueue	 queues[NVME_QUEUES_NUM]; //For the controller, for drives
+	CNVMeDisk	 disks[NVME_DISKS_MAX];
+	U8			 serial[NVME_SERIAL_SIZE],
+				 model[41],
+				 firmware[9];
+};
+
 #help_index "File/Low Level"
 //See $LK,"ST_BLKDEV_TYPES",A="MN:ST_BLKDEV_TYPES"$
 #define BDT_NULL				0
@@ -3799,7 +3945,8 @@ public class CBlkDev
 				 locked_flags,
 				 port_num;
 	U16 		*dev_id_record;
-	CSASDisk	*sas_disk; //NULL: AHCI
+	CSASDisk	*sas_disk;  //NULL: not a SAS disk
+	CNVMeDisk	*nvme_disk; //NULL: not an NVMe drive
 	F64 		 last_time;
 };
 

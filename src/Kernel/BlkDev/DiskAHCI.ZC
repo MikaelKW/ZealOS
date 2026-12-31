@@ -135,7 +135,7 @@ I64 AHCIPortSignatureGet(I64 port_num)
 {
 	CAHCIPort *port;
 
-	if (SASPortDisk(port_num))
+	if (SASPortDisk(port_num) || NVMePortDisk(port_num))
 		return AHCI_PxSIG_ATA; //A hard drive
 	if (port_num < 0 || port_num >= AHCI_MAX_PORTS)
 		return NULL;
@@ -739,6 +739,8 @@ I64 AHCIAtaBlksRead(CBlkDev *bd, U8 *buf, I64 blk, I64 count)
 		return 0;
 	if (bd->sas_disk)
 		return SASBlksRW(bd, buf, blk, count, FALSE);
+	if (bd->nvme_disk)
+		return NVMeBlksRW(bd, buf, blk, count, FALSE);
 	if (count <= AHCI_PRDT_MAX_BLOCKS)
 	{
 		return AHCIAtaBlksRW(bd, buf, blk, count, FALSE);
@@ -768,6 +770,8 @@ I64 AHCIAtaBlksWrite(CBlkDev *bd, U8 *buf, I64 blk, I64 count)
 		return 0;
 	if (bd->sas_disk)
 		return SASBlksRW(bd, buf, blk, count, TRUE);
+	if (bd->nvme_disk)
+		return NVMeBlksRW(bd, buf, blk, count, TRUE);
 	if (count <= AHCI_PRDT_MAX_BLOCKS)
 	{
 		return AHCIAtaBlksRW(bd, buf, blk, count, TRUE);
@@ -799,6 +803,11 @@ U0 AHCIAtaFlush(CBlkDev *bd)
 	if (bd->sas_disk)
 	{
 		SASFlush(bd);
+		return;
+	}
+	if (bd->nvme_disk)
+	{
+		NVMeFlush(bd);
 		return;
 	}
 	if (port->signature != AHCI_PxSIG_ATA)
@@ -1068,8 +1077,8 @@ Bool AHCIAtaInit(CBlkDev *bd)
 	CPortCmdHeader *cmd_header, *cmd_header_base;
 	I64				i;
 
-	if (bd->sas_disk)
-		return TRUE; //$LK,"SASPortInit",A="MN:SASPortInit"$() did it.
+	if (bd->sas_disk || bd->nvme_disk)
+		return TRUE; //$LK,"SASPortInit",A="MN:SASPortInit"$() or $LK,"NVMePortInit",A="MN:NVMePortInit"$() did it.
 
 	if (!bd->ahci_port)
 		return FALSE;

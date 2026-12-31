@@ -1,0 +1,575 @@
+/*NVMe drives: SSDs that are connected to PCI Express without a disk controller in between, also those in M.2 slots.
+Each of them is its own controller. We put commands of 64 bytes into a ring in memory (a queue), and get answers of
+16 bytes in another one. There is one pair of queues for questions to the controller and one for reading and writing.
+
+One command at a time for each controller, without interrupts.
+*/
+
+CNVMeCtrl	*nvme_ctrls = NULL; //All controllers
+CNVMeLock	 nvme_init_lock;
+Bool		 nvme_is_init = FALSE;
+
+U32 NVMeRegRead(CNVMeCtrl *ctrl, I64 rg)
+{
+	return *(ctrl->regs + rg)(U32 *);
+}
+
+U0 NVMeRegWrite(CNVMeCtrl *ctrl, I64 rg, U32 val)
+{
+	*(ctrl->regs + rg)(U32 *) = val;
+}
+
+U0 NVMeRegWrite64(CNVMeCtrl *ctrl, I64 rg, I64 val)
+{//Not all controllers accept 64 bits at once.
+	NVMeRegWrite(ctrl, rg, val.u32[0]);
+	NVMeRegWrite(ctrl, rg + 4, val.u32[1]);
+}
+
+Bool NVMeLock(CNVMeLock *lock)
+{//Returns FALSE if this task has the lock already.
+	if (Bt(&lock->locked, 0) && lock->owning_task == Fs)
+		return FALSE;
+	while (LBts(&lock->locked, 0))
+	{
+		if (lock->owning_task && !TaskValidate(lock->owning_task))
+		{//Killed. If its command was still running, is_busy is set.
+			lock->owning_task = NULL;
+			LBtr(&lock->locked, 0);
+		}
+		else
+			Yield;
+	}
+	lock->owning_task = Fs;
+
+	return TRUE;
+}
+
+U0 NVMeUnlock(CNVMeLock *lock)
+{
+	lock->owning_task = NULL;
+	LBtr(&lock->locked, 0);
+}
+
+Bool NVMeReadyWait(CNVMeCtrl *ctrl, Bool ready)
+{//Wait until the controller has started or stopped.
+	F64 timeout = tS + ctrl->ready_seconds;
+	U32 status;
+
+	while (TRUE)
+	{
+		status = NVMeRegRead(ctrl, NVMER_STATUS);
+		if (status == U32_MAX)
+			return FALSE; //Nobody there
+		if (status & NVME_STATUSF_READY == ready)
+			return TRUE;
+		if (ready && status & NVME_STATUSF_FATAL || tS > timeout)
+			return FALSE;
+		Yield;
+	}
+}
+
+I64 NVMeCmdOnce(CNVMeCtrl *ctrl, CNVMeQueue *queue, CNVMeCmd *cmd, F64 seconds)
+{//One try of a command. Returns 0, an NVME_ERR_ number, or the status from the controller.
+	CNVMeReply	*reply;
+	F64			 start = tS;
+	U32			 status;
+	I64			 id, res;
+
+	cmd->id = ++queue->last_id;
+	MemCopy(&queue->cmds[queue->cmd_idx], cmd, sizeof(CNVMeCmd));
+	if (++queue->cmd_idx == ctrl->queue_size)
+		queue->cmd_idx = 0;
+	ctrl->is_busy = TRUE;
+	*queue->cmd_doorbell = queue->cmd_idx;
+
+	do
+	{
+		reply = &queue->replies[queue->reply_idx];
+		while (reply->status & 1 == queue->old_phase)
+		{//This bit changes with each round through the ring.
+			if (tS > start + NVME_QUICK_SECONDS)
+			{//Most answers come sooner than other tasks would let us look again.
+				status = NVMeRegRead(ctrl, NVMER_STATUS);
+				if (status == U32_MAX)
+					return NVME_ERR_GONE;
+				if (status & (NVME_STATUSF_READY | NVME_STATUSF_FATAL) != NVME_STATUSF_READY || tS > start + seconds)
+					return NVME_ERR_TIMEOUT; //is_busy stays set: It could still write to our memory, so it must be reset first.
+				Yield;
+			}
+		}
+		id	= reply->id;
+		res	= reply->status >> 1;
+		if (++queue->reply_idx == ctrl->queue_size)
+		{
+			queue->reply_idx = 0;
+			queue->old_phase ^= 1;
+		}
+		*queue->reply_doorbell = queue->reply_idx;
+	}
+	while (id != cmd->id);
+	ctrl->is_busy = FALSE;
+
+	return res;
+}
+
+U0 NVMeQueueInit(CNVMeCtrl *ctrl, I64 num)
+{//Empty a pair of queues.
+	CNVMeQueue *queue = &ctrl->queues[num];
+
+	MemSet(queue->cmds, 0, NVME_PAGE_SIZE);
+	MemSet(queue->replies, 0, NVME_PAGE_SIZE);
+	queue->cmd_idx			= 0;
+	queue->reply_idx		= 0;
+	queue->old_phase		= 0;
+	queue->cmd_doorbell		= ctrl->regs + NVMER_DOORBELLS + 2 * num * ctrl->doorbell_size;
+	queue->reply_doorbell	= queue->cmd_doorbell(U8 *) + ctrl->doorbell_size;
+}
+
+I64 NVMeAdminCmd(CNVMeCtrl *ctrl, I64 opcode, I64 disk_id, U8 *buf, I64 arg0, I64 arg1)
+{//Question or order to the controller
+	CNVMeCmd cmd;
+
+	MemSet(&cmd, 0, sizeof(CNVMeCmd));
+	cmd.opcode	= opcode;
+	cmd.disk_id	= disk_id;
+	cmd.addr	= buf;
+	cmd.args[0]	= arg0;
+	cmd.args[1]	= arg1;
+
+	return NVMeCmdOnce(ctrl, &ctrl->queues[0], &cmd, 30);
+}
+
+Bool NVMeStart(CNVMeCtrl *ctrl)
+{//Reset the controller, whatever it did before, and give it our queues.
+	CNVMeCtrlInfo	*info = ctrl->buf;
+	U32				 config;
+	U8				 serial[NVME_SERIAL_SIZE];
+	I64				 i, caps, err;
+
+	ctrl->is_running = FALSE;
+	caps = NVMeRegRead(ctrl, NVMER_CAPS) | NVMeRegRead(ctrl, NVMER_CAPS + 4) << 32;
+	if (caps == -1)
+	{
+		"NVMe: The controller does not answer.\n";
+		return FALSE;
+	}
+	ctrl->ready_seconds	= caps.u8[3] / 2.0 + 2;
+	ctrl->doorbell_size	= 4 << (caps >> 32 & 0xF);
+	ctrl->queue_size	= MinI64(caps.u16[0] + 1, NVME_QUEUE_SIZE);
+	if (caps >> 48 & 0xF || ctrl->queue_size < 2)
+	{//Its smallest pages are larger than ours.
+		"NVMe: Unknown kind of controller: %016X\n", caps;
+		return FALSE;
+	}
+
+	config = NVMeRegRead(ctrl, NVMER_CONFIG);
+	if (config & NVME_CONFIGF_ENABLE)
+	{//The BIOS or an earlier ZealOS used it. It must not be stopped while it is still starting.
+		NVMeReadyWait(ctrl, TRUE);
+		NVMeRegWrite(ctrl, NVMER_CONFIG, config & ~NVME_CONFIGF_ENABLE);
+	}
+	if (!NVMeReadyWait(ctrl, FALSE))
+	{
+		"NVMe: The controller does not stop. Status: %08X\n", NVMeRegRead(ctrl, NVMER_STATUS);
+		return FALSE;
+	}
+	ctrl->is_busy = FALSE;
+
+	for (i = 0; i < NVME_QUEUES_NUM; i++)
+		NVMeQueueInit(ctrl, i);
+	NVMeRegWrite(ctrl, NVMER_INT_MASK, U32_MAX);
+	NVMeRegWrite(ctrl, NVMER_ADMIN_SIZES, (ctrl->queue_size - 1) * 0x10001); //Both queues
+	NVMeRegWrite64(ctrl, NVMER_ADMIN_CMDS, ctrl->queues[0].cmds);
+	NVMeRegWrite64(ctrl, NVMER_ADMIN_REPLIES, ctrl->queues[0].replies);
+	config = NVME_CONFIG;
+	if (caps >> 37 & 0x41 == 0x40)
+		config |= NVME_CONFIGF_ALL_SETS; //It wants to be asked for all of its command sets.
+	NVMeRegWrite(ctrl, NVMER_CONFIG, config);
+	NVMeRegWrite(ctrl, NVMER_CONFIG, config | NVME_CONFIGF_ENABLE);
+	if (!NVMeReadyWait(ctrl, TRUE))
+	{
+		"NVMe: The controller does not get ready. Status: %08X\n", NVMeRegRead(ctrl, NVMER_STATUS);
+		return FALSE;
+	}
+
+	MemSet(info, 0, NVME_PAGE_SIZE);
+	if (err = NVMeAdminCmd(ctrl, NVME_ADMIN_IDENTIFY, 0, info, NVME_INFO_CTRL, 0))
+	{
+		"NVMe: The controller does not describe itself. Error %04X\n", err;
+		return FALSE;
+	}
+	DiskTextCopy(serial, info->serial, 20);
+	if (!ctrl->is_known)
+	{
+		StrCopy(ctrl->serial, serial);
+		DiskTextCopy(ctrl->model, info->model, 40);
+		DiskTextCopy(ctrl->firmware, info->firmware, 8);
+		ctrl->disk_ids_num	= info->disk_ids_num;
+		ctrl->max_blks		= NVME_MAX_BLKS;
+		if (0 < info->max_size < 7)
+			ctrl->max_blks = (NVME_PAGE_SIZE / BLK_SIZE) << info->max_size;
+		ctrl->is_known = TRUE;
+	}
+	else if (StrCompare(serial, ctrl->serial))
+	{//Never write to the wrong drive.
+		"NVMe: There is another drive now.\n";
+		return FALSE;
+	}
+
+	NVMeAdminCmd(ctrl, NVME_ADMIN_FEATURE_SET, 0, NULL, NVME_FEATURE_QUEUES_NUM, 0); //One pair. Then make it, answers first.
+	if ((err = NVMeAdminCmd(ctrl, NVME_ADMIN_REPLIES_NEW, 0, ctrl->queues[1].replies, 1 | (ctrl->queue_size - 1) << 16, 1)) ||
+		(err = NVMeAdminCmd(ctrl, NVME_ADMIN_CMDS_NEW, 0, ctrl->queues[1].cmds, 1 | (ctrl->queue_size - 1) << 16, 1 | 1 << 16)))
+	{
+		"NVMe: The controller does not accept our queues. Error %04X\n", err;
+		return FALSE;
+	}
+	ctrl->is_running = TRUE;
+
+	return TRUE;
+}
+
+I64 NVMeDiskCmd(CNVMeDisk *disk, I64 opcode, U8 *buf=NULL, I64 blk=0, I64 count=0, F64 seconds=30)
+{//Command to a drive, again if there is a reason to. Returns 0 or the error, see $LK,"NVMeCmdOnce",A="MN:NVMeCmdOnce"$().
+	CNVMeCtrl	*ctrl = disk->ctrl;
+	CNVMeCmd	 cmd;
+	I64			 i, addr, size = count << BLK_SIZE_BITS, res, tries = 0;
+	Bool		 unlock = NVMeLock(&ctrl->lock), again = TRUE, break_unlock = BreakLock;
+
+	MemSet(&cmd, 0, sizeof(CNVMeCmd));
+	cmd.opcode	= opcode;
+	cmd.disk_id	= disk->id;
+	if (size)
+	{//The first page and the second one, or a list of all others
+		cmd.addr = buf;
+		addr  = buf & ~(NVME_PAGE_SIZE - 1) + NVME_PAGE_SIZE;
+		size -= addr - buf(I64);
+		if (size > NVME_PAGE_SIZE)
+		{
+			cmd.addr2 = ctrl->pages;
+			for (i = 0; size > 0; i++)
+			{
+				ctrl->pages[i] = addr;
+				addr += NVME_PAGE_SIZE;
+				size -= NVME_PAGE_SIZE;
+			}
+		}
+		else if (size > 0)
+			cmd.addr2 = addr;
+		cmd.args[0] = blk.u32[0];
+		cmd.args[1] = blk.u32[1];
+		cmd.args[2] = count - 1;
+	}
+
+	while (again)
+	{
+		again = FALSE;
+		if (ctrl->is_gone || (ctrl->is_busy || !ctrl->is_running) && !NVMeStart(ctrl))
+		{
+			ctrl->is_gone = TRUE; //The next command does not wait again.
+			res = NVME_ERR_GONE;
+		}
+		else if (res = NVMeCmdOnce(ctrl, &ctrl->queues[1], &cmd, seconds))
+		{
+			if (res == NVME_ERR_TIMEOUT)
+			{
+				SysErr("NVMe: No answer from %s, it will be reset.\n", ctrl->model);
+				again = ++tries < 2;
+			}
+			else if (res != NVME_ERR_GONE && !(res & NVME_ERRF_FINAL) && ++tries < 6)
+			{
+				again = TRUE;
+				Sleep(tries * 50);
+			}
+		}
+	}
+	if (break_unlock)
+		BreakUnlock;
+	if (unlock)
+		NVMeUnlock(&ctrl->lock);
+
+	return res;
+}
+
+U0 NVMeDiskAdd(CNVMeCtrl *ctrl, I64 id)
+{//Ask for the size of a drive ("namespace"), and add it to the list if it is there.
+	CNVMeDiskInfo	*info = ctrl->buf;
+	CNVMeDisk		*disk = &ctrl->disks[ctrl->disks_num];
+	CNVMeFormat		*format;
+
+	MemSet(info, 0, NVME_PAGE_SIZE);
+	if (!NVMeAdminCmd(ctrl, NVME_ADMIN_IDENTIFY, id, info, NVME_INFO_DISK, 0) && info->blks)
+	{
+		format = info->formats;
+		format += info->format & 0xF | (info->format & 0x60) >> 1;
+		disk->ctrl		= ctrl;
+		disk->id		= id;
+		disk->blks		= info->blks;
+		disk->blk_size	= 1 << format->blk_bits;
+		disk->meta_size	= format->meta_size;
+		ctrl->disks_num++;
+	}
+}
+
+U0 NVMeDisksFind(CNVMeCtrl *ctrl)
+{//A controller nearly always has one drive, with number 1.
+	U32	ids[NVME_DISKS_MAX];
+	I64	i;
+
+	MemSet(ctrl->buf, 0, NVME_PAGE_SIZE);
+	if (NVMeAdminCmd(ctrl, NVME_ADMIN_IDENTIFY, 0, ctrl->buf, NVME_INFO_DISK_IDS, 0))
+	{//The oldest controllers don't have this list.
+		for (i = 0; i < NVME_DISKS_MAX; i++)
+		{
+			ids[i] = 0;
+			if (i < ctrl->disk_ids_num)
+				ids[i] = i + 1;
+		}
+	}
+	else
+		MemCopy(ids, ctrl->buf, sizeof(ids));
+	for (i = 0; i < NVME_DISKS_MAX && ids[i]; i++)
+		NVMeDiskAdd(ctrl, ids[i]);
+}
+
+Bool NVMeDiskIsUsable(CNVMeDisk *disk)
+{//ZealOS needs blocks of 512 bytes.
+	return !disk->ctrl->is_gone && disk->blk_size == BLK_SIZE && !disk->meta_size;
+}
+
+U0 NVMeDiskRep(CNVMeDisk *disk)
+{
+	"%s", disk->ctrl->model;
+	if (*disk->ctrl->serial)
+		", serial %s", disk->ctrl->serial;
+	if (disk->ctrl->disks_num > 1)
+		", part %d", disk->id;
+	", %d MiB", disk->blks * disk->blk_size / 1048576;
+	if (disk->ctrl->is_gone)
+		" (gone)";
+	else if (!NVMeDiskIsUsable(disk))
+	{
+		" (blocks of %d", disk->blk_size;
+		if (disk->meta_size)
+			" + %d", disk->meta_size;
+		" bytes, not supported)";
+	}
+}
+
+U0 NVMeCtrlAdd(I64 bdf)
+{//Start a controller and look for its drives. The caller has the lock.
+	CNVMeCtrl	*ctrl, **last = &nvme_ctrls;
+	I64			 i, bar, port_base = NVME_PORT_BASE;
+	U8			*regs;
+
+	while (*last)
+	{
+		if ((*last)->bdf == bdf)
+			return; //Added by a task that was killed before it had them all
+		port_base = (*last)->port_base + (*last)->disks_num;
+		last	  = &(*last)->next;
+	}
+
+	"\nNVMe: Controller found, PCI ID %08X\n", PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_VENDOR_ID);
+	bar = PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_BASE0);
+	if (bar & 6 == 4) //64-bit address
+		bar |= PCIReadU32(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_BASE1) << 32;
+	if (bar & 1 || !(bar & ~0xF))
+	{
+		"NVMe: The BIOS gave its registers no address.\n";
+		return;
+	}
+	if (!(regs = DevRegsMap(bar & ~0xF)))
+	{
+		"NVMe: Too many controllers.\n";
+		return;
+	}
+	//Memory access and bus mastering on, interrupts off.
+	PCIWriteU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND,
+				PCIReadU16(bdf.u8[2], bdf.u8[1], bdf.u8[0], PCIR_COMMAND) | 0x406);
+
+	ctrl			= CAlloc(sizeof(CNVMeCtrl), sys_task);
+	ctrl->regs		= regs;
+	ctrl->bdf		= bdf;
+	ctrl->port_base	= port_base;
+	ctrl->buf		= CAllocAligned(NVME_PAGE_SIZE, NVME_PAGE_SIZE, sys_task);
+	ctrl->pages		= CAllocAligned(NVME_PAGE_SIZE, NVME_PAGE_SIZE, sys_task);
+	for (i = 0; i < NVME_QUEUES_NUM; i++)
+	{
+		ctrl->queues[i].cmds	= CAllocAligned(NVME_PAGE_SIZE, NVME_PAGE_SIZE, sys_task);
+		ctrl->queues[i].replies	= CAllocAligned(NVME_PAGE_SIZE, NVME_PAGE_SIZE, sys_task);
+	}
+
+	if (NVMeStart(ctrl))
+	{
+		NVMeDisksFind(ctrl);
+		for (i = 0; i < ctrl->disks_num; i++)
+		{
+			"NVMe: Port %d: ", port_base + i;
+			NVMeDiskRep(&ctrl->disks[i]);
+			'\n';
+		}
+	}
+	*last = ctrl; //Other tasks see it only now that its drives are known.
+}
+
+I64 NVMeInit()
+{//Look for controllers and their drives. Returns the number of drives.
+	CNVMeCtrl	*ctrl;
+	I64			 i, bdf, res = 0;
+	Bool		 unlock;
+
+	if (!nvme_is_init)
+	{
+		unlock = NVMeLock(&nvme_init_lock);
+		for (i = 0; !nvme_is_init && (bdf = PCIClassFind(PCIC_STORAGE << 16 | PCISC_NVME << 8 | PCIP_NVME, i)) != -1; i++)
+			NVMeCtrlAdd(bdf);
+		nvme_is_init = TRUE;
+		if (unlock)
+			NVMeUnlock(&nvme_init_lock);
+	}
+
+	for (ctrl = nvme_ctrls; ctrl; ctrl = ctrl->next)
+		res += ctrl->disks_num;
+
+	return res;
+}
+
+CNVMeDisk *NVMePortDisk(I64 port_num)
+{//Drive of a port number, NULL if there is none that ZealOS can use.
+	CNVMeCtrl *ctrl;
+
+	if (port_num < NVME_PORT_BASE)
+		return NULL;
+	NVMeInit;
+	for (ctrl = nvme_ctrls; ctrl; ctrl = ctrl->next)
+		if (ctrl->port_base <= port_num < ctrl->port_base + ctrl->disks_num && NVMeDiskIsUsable(&ctrl->disks[port_num - ctrl->port_base]))
+			return &ctrl->disks[port_num - ctrl->port_base];
+
+	return NULL;
+}
+
+I64 NVMePortFind(U8 *serial, I64 id, I64 port_num)
+{//Port of the drive with this serial number. It can change when others are added. If it is not there, port_num.
+	CNVMeCtrl	*ctrl;
+	I64			 i;
+
+	NVMeInit;
+	for (ctrl = nvme_ctrls; ctrl; ctrl = ctrl->next)
+		if (!StrCompare(ctrl->serial, serial))
+			for (i = 0; i < ctrl->disks_num; i++)
+				if (ctrl->disks[i].id == id && NVMeDiskIsUsable(&ctrl->disks[i]))
+					return ctrl->port_base + i;
+
+	return port_num;
+}
+
+U8 *NVMePortCode(I64 port_num)
+{//ZealC code that makes bd the drive of this port, also after a restart. $LK,"Mount2",A="MN:Mount2"$() calls this by name.
+	CNVMeDisk *disk = NVMePortDisk(port_num);
+
+	if (disk && *disk->ctrl->serial && DiskTextIsPlain(disk->ctrl->serial))
+		return MStrPrint("NVMePortInit(bd, NVMePortFind(\"%s\", %d, %d));", disk->ctrl->serial, disk->id, port_num);
+
+	return MStrPrint("NVMePortInit(bd, %d);", port_num);
+}
+
+U0 NVMePortInit(CBlkDev *bd, I64 port_num)
+{//Make bd the drive of this port. Counterpart of $LK,"AHCIPortInit",A="MN:AHCIPortInit"$().
+	CNVMeDisk *disk = NVMePortDisk(port_num);
+
+	if (!disk)
+	{
+		SysErr("NVMe: No usable drive at port %d.\n", port_num);
+		throw('NVMe');
+	}
+	bd->nvme_disk	= disk;
+	bd->port_num	= port_num;
+	bd->max_blk		= disk->blks - 1;
+
+	//Name and serial number go where those of ATA disks are, for $LK,"DriveRep",A="MN:DriveRep"$() and others.
+	Free(bd->dev_id_record);
+	bd->dev_id_record = CAlloc(512, sys_task);
+	ATAIdTextSet(bd->dev_id_record + 27, disk->ctrl->model, 20);
+	ATAIdTextSet(bd->dev_id_record + 10, disk->ctrl->serial, 10);
+}
+
+I64 NVMeBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
+{//Read or write any number of blocks. Returns the number of bytes. Throws 'NVMe' if it fails.
+	CNVMeDisk	*disk = bd->nvme_disk;
+	U8			*buf2 = NULL, *data;
+	I64			 n, err, opcode = NVME_CMD_READ, res = 0;
+
+	if (write)
+		opcode = NVME_CMD_WRITE;
+	if (buf & 3)
+		buf2 = MAlloc(disk->ctrl->max_blks << BLK_SIZE_BITS); //The drive needs addresses that can be divided by 4.
+	while (count > 0)
+	{
+		n	 = MinI64(count, disk->ctrl->max_blks);
+		data = buf;
+		if (buf2)
+		{
+			data = buf2;
+			if (write)
+				MemCopy(buf2, buf, n << BLK_SIZE_BITS);
+		}
+		if (err = NVMeDiskCmd(disk, opcode, data, blk, n))
+		{
+			Free(buf2);
+			SysErr("NVMe: Port %d: Error %04X at block %d\n", bd->port_num, err, blk);
+			throw('NVMe');
+		}
+		if (buf2 && !write)
+			MemCopy(buf, buf2, n << BLK_SIZE_BITS);
+		blk	  += n;
+		count -= n;
+		buf	  += n << BLK_SIZE_BITS;
+		res	  += n << BLK_SIZE_BITS;
+	}
+	Free(buf2);
+	if (!write)
+		blkdev.read_count += res >> BLK_SIZE_BITS;
+
+	return res;
+}
+
+U0 NVMeFlush(CBlkDev *bd)
+{//Make the drive write its cache to the medium. Throws 'NVMe' if it fails.
+	I64 err;
+
+	if (err = NVMeDiskCmd(bd->nvme_disk, NVME_CMD_FLUSH,,,, 60))
+	{
+		SysErr("NVMe: Port %d: Error %04X while flushing\n", bd->port_num, err);
+		throw('NVMe');
+	}
+}
+
+U0 NVMeRep()
+{//List the NVMe drives. $LK,"SATARep",A="MN:SATARep"$() calls it by name.
+	CNVMeCtrl	*ctrl;
+	I64			 i, port;
+	Bool		 unlock;
+
+	NVMeInit;
+	for (ctrl = nvme_ctrls; ctrl; ctrl = ctrl->next)
+	{
+		if (ctrl->is_gone)
+		{//Try once more.
+			unlock = NVMeLock(&ctrl->lock);
+			ctrl->is_gone = !NVMeStart(ctrl);
+			if (unlock)
+				NVMeUnlock(&ctrl->lock);
+		}
+		for (i = 0; i < ctrl->disks_num; i++)
+		{
+			port = ctrl->port_base + i;
+			if (!IsRaw)
+				"$$PURPLE$$ $$BT,\"%d\",LM=\"%d\n\"$$$$FG$$", port, port;
+			else
+				"[%d]", port;
+			"\tNVMe: ";
+			NVMeDiskRep(&ctrl->disks[i]);
+			"\n\n";
+		}
+	}
+}

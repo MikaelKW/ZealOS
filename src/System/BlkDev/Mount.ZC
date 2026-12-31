@@ -144,7 +144,10 @@ public I64 SATARep(I64 bd_type=BDT_NULL)
 		"blkdev.ahci_hba is NULL !\n\n";
 
 	if (show_ata)
-		CallExtStr("SASRep"); //By name, because an older kernel that compiles this one doesn't have it.
+	{//By name, because an older kernel that compiles this one doesn't have them.
+		CallExtStr("SASRep");
+		CallExtStr("NVMeRep");
+	}
 
 	return num;
 }
@@ -241,7 +244,14 @@ U8 Mount2(U8 boot_drive_let, CDoc *_doc, Bool _caller_is_prtdisk)
 			}
 			DocPrint(doc, "\"bd = BlkDevNextFreeSlot('%C', %d);\n\";\n", drv_let, type);
 			DocPrint(doc, "bd = BlkDevNextFreeSlot(\'%C\', %d);\n", drv_let, type);
-			if (port >= SAS_PORT_BASE)
+			if (port >= NVME_PORT_BASE)
+			{
+				DocPrint(doc, "\"NVMePortInit(bd, %d);\n\";\n", port);
+				code = CallExtStr("NVMePortCode", port);
+				DocPrint(doc, "%s\n", code);
+				Free(code);
+			}
+			else if (port >= SAS_PORT_BASE)
 			{
 				DocPrint(doc, "\"SASPortInit(bd, %d);\n\";\n", port);
 				code = CallExtStr("SASPortCode", port);
