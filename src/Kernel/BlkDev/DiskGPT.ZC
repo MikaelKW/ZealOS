@@ -1,5 +1,5 @@
 //GUID Partition Table (GPT). See $LK,"::/Doc/GPT.DD"$.
-//Partitions on GPT disks are mounted, but the table itself is never written.
+//Partitions on GPT disks are mounted, but the table itself is never written. It counts in blocks of the disk.
 
 #define GPT_SIGNATURE		'EFI PART'
 #define GPT_HEADER_SIZE		92
@@ -90,26 +90,26 @@ U8 *GPTReadCopy(CBlkDev *bd, I64 blk, CGPTHeader *header)
 //NULL if damaged.
 	CGPTHeader	*buf;
 	U8			*res = NULL;
-	I64			 size, blks;
+	I64			 size, blks, unit = bd->blk_size >> BLK_SIZE_BITS;
 	Bool		 unlock;
 
-	if (!(1 <= blk <= bd->max_blk))
+	if (!(1 <= blk <= bd->max_blk / unit))
 		return NULL;
 	buf = MAlloc(BLK_SIZE);
 	unlock = BlkDevLock(bd);
-	AHCIAtaBlksRead(bd, buf, blk, 1);
+	AHCIAtaBlksRead(bd, buf, blk * unit, 1);
 	MemCopy(header, buf, sizeof(CGPTHeader));
 	buf->header_crc = 0;
 	size = header->entries_count * header->entry_size;
-	blks = (size + BLK_SIZE - 1) >> BLK_SIZE_BITS;
+	blks = (size + bd->blk_size - 1) / bd->blk_size;
 	if (header->signature == GPT_SIGNATURE && GPT_HEADER_SIZE <= header->header_size <= BLK_SIZE &&
 			GPTCRC32(buf, header->header_size) == header->header_crc && header->my_blk == blk &&
 			header->entry_size >= GPT_ENTRY_SIZE && header->entries_count &&
 			header->entries_count <= GPT_ENTRIES_LIMIT / header->entry_size &&
-			2 <= header->entries_blk <= bd->max_blk + 1 - blks)
+			2 <= header->entries_blk <= bd->max_blk / unit + 1 - blks)
 	{
-		res = MAlloc(blks << BLK_SIZE_BITS);
-		AHCIAtaBlksRead(bd, res, header->entries_blk, blks);
+		res = MAlloc(blks * bd->blk_size);
+		AHCIAtaBlksRead(bd, res, header->entries_blk * unit, blks * unit);
 		if (GPTCRC32(res, size) != header->entries_crc)
 		{
 			Free(res);
@@ -129,7 +129,7 @@ U8 *GPTRead(CBlkDev *bd, CGPTHeader *header)
 
 	if (!res)
 	{
-		if (res = GPTReadCopy(bd, bd->max_blk, header))
+		if (res = GPTReadCopy(bd, bd->max_blk / bd->blk_size >> BLK_SIZE_BITS, header))
 			"The main GPT partition table is damaged, using the backup.\n";
 		else
 			"The GPT partition table is damaged, the disk is not mounted.\n";
@@ -152,14 +152,14 @@ I64 GPTFSFind(CBlkDev *bd, CGPTEntry *entry)
 	U8			*buf;
 	CRedSeaBoot	*redsea;
 	CFAT32Boot	*fat;
-	I64			 res = FSt_UNKNOWN;
+	I64			 res = FSt_UNKNOWN, unit = bd->blk_size >> BLK_SIZE_BITS;
 
 	if (entry->type_guid[0] == gpt_swap_type[0] && entry->type_guid[1] == gpt_swap_type[1])
 		return FSt_SWAP;
-	if (!GPTIsFSType(entry) || entry->last_blk - entry->first_blk < GPT_PROBE_BLKS)
+	if (!GPTIsFSType(entry) || (entry->last_blk - entry->first_blk) * unit < GPT_PROBE_BLKS)
 		return FSt_UNKNOWN;
 	buf = MAlloc(GPT_PROBE_BLKS << BLK_SIZE_BITS);
-	AHCIAtaBlksRead(bd, buf, entry->first_blk, GPT_PROBE_BLKS);
+	AHCIAtaBlksRead(bd, buf, entry->first_blk * unit, GPT_PROBE_BLKS);
 	redsea	= buf;
 	fat		= buf;
 	if (redsea->signature2 == 0xAA55 && redsea->signature == MBR_PT_REDSEA)
@@ -188,7 +188,7 @@ Bool GPTFormatCheck(CDrive *drive)
 		if (0 <= drive->prt_num < header.entries_count)
 		{
 			entry = entries + drive->prt_num * header.entry_size;
-			res = entry->first_blk == drive->drv_offset && GPTIsFSType(entry);
+			res = entry->first_blk * drive->bd->blk_size >> BLK_SIZE_BITS == drive->drv_offset && GPTIsFSType(entry);
 		}
 		Free(entries);
 	}
@@ -205,7 +205,7 @@ I64 BlkDevGPTAdd(CBlkDev *bd, I64 prt_num, Bool make_free)
 	CGPTEntry	*entry;
 	CDrive		*drive;
 	U8			*entries;
-	I64			 i, drv_let = bd->first_drive_let, res = 0;
+	I64			 i, drv_let = bd->first_drive_let, res = 0, unit = bd->blk_size >> BLK_SIZE_BITS;
 
 	if (!(entries = GPTRead(bd, &header)))
 		return 0;
@@ -213,7 +213,7 @@ I64 BlkDevGPTAdd(CBlkDev *bd, I64 prt_num, Bool make_free)
 	{
 		entry = entries + i * header.entry_size;
 		if ((prt_num < 0 || i == prt_num) && (entry->type_guid[0] || entry->type_guid[1]) &&
-				2 <= entry->first_blk <= entry->last_blk && entry->last_blk <= bd->max_blk)
+				2 <= entry->first_blk <= entry->last_blk && entry->last_blk <= bd->max_blk / unit)
 		{
 			if (!make_free)
 				while (Letter2BlkDevType(drv_let) == bd->type &&
@@ -226,8 +226,8 @@ I64 BlkDevGPTAdd(CBlkDev *bd, I64 prt_num, Bool make_free)
 			}
 			drive = DriveMakeFreeSlot(drv_let);
 			drive->bd				= bd;
-			drive->drv_offset		= entry->first_blk;
-			drive->size				= entry->last_blk - entry->first_blk + 1;
+			drive->drv_offset		= entry->first_blk * unit;
+			drive->size				= (entry->last_blk - entry->first_blk + 1) * unit;
 			drive->prt_num			= i;
 			drive->drive_signature	= DRIVE_SIGNATURE_VAL;
 			drive->fs_type			= GPTFSFind(bd, entry);

@@ -26,19 +26,21 @@ CDate Dos2CDate(U16 t, U16 d)
 
 U0 FAT32Init(CDrive *drive)
 {
-	CFAT32Boot br32;
-	Bool unlock;
+	CFAT32Boot	br32;
+	I64			unit;
+	Bool		unlock;
 
 	try
 	{
 		unlock = DriveLock(drive);
 		drive->fs_type = FSt_FAT32;
 		BlkRead(drive, &br32, drive->drv_offset, 1);
-		drive->file_system_info_sect	= drive->drv_offset + br32.file_system_info_sect;
-		drive->fat1						= drive->drv_offset + br32.reserved_sects;
-		drive->fat2						= drive->fat1 + br32.sects_per_fat;
-		drive->data_area				= drive->fat2 + br32.sects_per_fat - 2 * br32.sects_per_clus; //Starts at Clus 2
-		drive->spc						= br32.sects_per_clus;
+		unit = MaxI64(br32.bytes_per_sect >> BLK_SIZE_BITS, 1); //Sects are larger on disks with larger blocks.
+		drive->file_system_info_sect	= drive->drv_offset + br32.file_system_info_sect * unit;
+		drive->fat1						= drive->drv_offset + br32.reserved_sects * unit;
+		drive->fat2						= drive->fat1 + br32.sects_per_fat * unit;
+		drive->spc						= br32.sects_per_clus * unit;
+		drive->data_area				= drive->fat2 + br32.sects_per_fat * unit - 2 * drive->spc; //Starts at Clus 2
 		drive->root_clus				= br32.root_clus;
 		DriveFATBlkAlloc(drive);
 		Free(drive->fis);
@@ -71,7 +73,7 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 	CFAT32Boot			*br    = CAlloc(BLK_SIZE);
 	CFAT32FileInfoSect	*fis   = CAlloc(BLK_SIZE);
 	CDrive				*drive = Letter2Drive(drv_let);
-	I64					 i, l;
+	I64					 i, l, unit = drive->bd->blk_size >> BLK_SIZE_BITS;
 
 	try
 	{
@@ -82,7 +84,7 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		br->jump_and_nop[1]		= offset(CFAT32Boot.code) - 2;
 		br->jump_and_nop[2]		= OC_NOP;
 		br->oem_name[0](I64)	= 'MSWIN4.1';
-		br->bytes_per_sect		= BLK_SIZE;
+		br->bytes_per_sect		= drive->bd->blk_size; //Linux doesn't mount it with smaller ones.
 
 		if (drive->size <= 500000)
 			br->sects_per_clus = 1;
@@ -98,12 +100,13 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 			br->sects_per_clus = 32;
 		else
 			br->sects_per_clus = 64;
+		br->sects_per_clus = MaxI64(br->sects_per_clus / unit, 1);
 
 		br->reserved_sects			= 32;
 		br->copies_of_fat			= 2;
 		br->media_desc				= 0xF8;
-		br->sects					= drive->size;
-		l = (br->sects / br->sects_per_clus) >> (BLK_SIZE_BITS - 2) + 1;
+		br->sects					= drive->size / unit;
+		l = br->sects / br->sects_per_clus / (br->bytes_per_sect / sizeof(U32)) + 1;
 		br->sects_per_fat			= l;
 		br->root_clus				= 2;
 		br->file_system_info_sect	= 1;
@@ -122,12 +125,12 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		fis->signature3				= 0xAA550000;
 
 		if (quick)
-			i = br->reserved_sects + 2 * l + 4 * br->sects_per_clus;
+			i = (br->reserved_sects + 2 * l + 4 * br->sects_per_clus) * unit;
 		else
 			i = drive->size;
 		BlkWriteZero(drive, drive->drv_offset, i);
 
-		BlkWrite(drive, fis, drive->drv_offset + br->file_system_info_sect, 1);
+		BlkWrite(drive, fis, drive->drv_offset + br->file_system_info_sect * unit, 1);
 		BlkWrite(drive, br, drive->drv_offset, 1);
 		FAT32Init(drive);
 		drive->cur_fat_blk[0] = 0x0FFFFF00 | br->media_desc; //Clus #0 holds the media type. Some UEFI firmware checks it.
@@ -135,8 +138,8 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		ClusAlloc(drive, 0, 1, FALSE); //Alloc #1
 		br->root_clus = ClusAlloc(drive, 0, 1, FALSE);
 		BlkWrite(drive, br, drive->drv_offset, 1);
-		BlkWrite(drive, br, drive->drv_offset + br->backup_boot_sect, 1);
-		BlkWrite(drive, fis, drive->drv_offset + br->backup_boot_sect + br->file_system_info_sect, 1);
+		BlkWrite(drive, br, drive->drv_offset + br->backup_boot_sect * unit, 1);
+		BlkWrite(drive, fis, drive->drv_offset + (br->backup_boot_sect + br->file_system_info_sect) * unit, 1);
 		drive->fis->free_clus = (drive->size + drive->drv_offset - drive->data_area) / drive->spc - 2; //Clus #0 and #1 don't exist
 		FAT32FreeCountAdd(drive, -1); //Root dir
 		FAT32Init(drive);

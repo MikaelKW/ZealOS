@@ -33,7 +33,7 @@ U0 BlkDevLockFwdingSet(CBlkDev *bd)
 I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free)
 {//It will mount just one partition of prt_num>=0.
 //When repartitioing whole drive, whole_drive=TRUE.
-	I64			 i, j, ext_base, offset, res = 0, num = 0;
+	I64			 i, j, ext_base, offset, res = 0, num = 0, unit = bd->blk_size >> BLK_SIZE_BITS; //Partition tables count in blocks of the disk.
 	CDrive		*drive;
 	CRedSeaBoot	 br;
 	CMasterBoot	 mbr;
@@ -95,7 +95,7 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 				ext_base = INVALID_CLUS;
 				while (prt_num < 0 || num <= prt_num)
 				{
-					AHCIAtaBlksRead(bd, &mbr, offset, 1);
+					AHCIAtaBlksRead(bd, &mbr, offset * unit, 1);
 					if (mbr.signature != 0xAA55)
 						break;
 					j = -1;
@@ -108,8 +108,8 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 							else
 								drive = DriveMakeFreeSlot(DriveNextFreeLet(bd->first_drive_let + res));
 							drive->bd			= bd;
-							drive->drv_offset	= mbr.p[i].offset + offset;
-							drive->size 		= mbr.p[i].size;
+							drive->drv_offset	= (mbr.p[i].offset + offset) * unit;
+							drive->size 		= mbr.p[i].size * unit;
 							switch (mbr.p[i].type)
 							{
 								case MBR_PT_REDSEA:

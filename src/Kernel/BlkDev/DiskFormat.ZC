@@ -1,12 +1,13 @@
 Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 {//Very dangerous
-	I64			 i, j, ext_base, drv_num, offset, cur_type;
+	I64			 i, j, ext_base, drv_num, offset, cur_type, unit;
 	CMasterBoot	 mbr;
 	CBlkDev		*bd;
 
 	drv_let = Letter2Letter(drv_let);
 	bd = Letter2BlkDev(drv_let);
 	drv_num = bd->first_drive_let - 'A';
+	unit = bd->blk_size >> BLK_SIZE_BITS; //Partition tables count in blocks of the disk.
 	switch (bd->type)
 	{
 		case BDT_ATA:
@@ -16,7 +17,7 @@ Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 			ext_base = INVALID_CLUS;
 			while (TRUE)
 			{
-				AHCIAtaBlksRead(bd, &mbr, offset, 1);
+				AHCIAtaBlksRead(bd, &mbr, offset * unit, 1);
 				j =- 1;
 				for (i = 0; i < 4; i++)
 				{
@@ -41,7 +42,7 @@ Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 
 									case FSt_EXT2: //Not made active: the boot partition keeps that.
 										mbr.p[i].type = MBR_PT_LINUX;
-										AHCIAtaBlksWrite(bd, &mbr, offset, 1);
+										AHCIAtaBlksWrite(bd, &mbr, offset * unit, 1);
 										return TRUE;
 
 									case FSt_ISO9660:
@@ -52,7 +53,7 @@ Bool DriveTypeSet(U8 drv_let, I64 type=FSt_REDSEA)
 										throw('Drive');
 								}
 								mbr.p[i].active = 0x80;
-								AHCIAtaBlksWrite(bd, &mbr, offset, 1);
+								AHCIAtaBlksWrite(bd, &mbr, offset * unit, 1);
 								return TRUE;
 							}
 							drv_num++;
