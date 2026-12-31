@@ -3215,6 +3215,7 @@ class CFAT32DirEntryLong
 
 #define FAT32_ENTRIES_PER_BLK 	(BLK_SIZE / sizeof(CFAT32DirEntry))
 #define FAT32_ENTRIES_BITS		Bsf(FAT32_ENTRIES_PER_BLK)
+#define FAT32_CLUS_MIN			65525 //UEFI and boot loaders think it is FAT16 if there are less.
 
 class CPalindromeU16
 {

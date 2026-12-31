@@ -141,6 +141,9 @@ U0 FAT32Format(U8 drv_let, Bool quick=TRUE)
 		BlkWrite(drive, br, drive->drv_offset + br->backup_boot_sect * unit, 1);
 		BlkWrite(drive, fis, drive->drv_offset + (br->backup_boot_sect + br->file_system_info_sect) * unit, 1);
 		drive->fis->free_clus = (drive->size + drive->drv_offset - drive->data_area) / drive->spc - 2; //Clus #0 and #1 don't exist
+		if (drive->fis->free_clus < FAT32_CLUS_MIN)
+			"This partition is too small to start a computer from. FAT32 needs %d MiB for that on this disk.\n",
+				FAT32_CLUS_MIN * br->bytes_per_sect / 1048576 + 5;
 		FAT32FreeCountAdd(drive, -1); //Root dir
 		FAT32Init(drive);
 		DriveUnlock(drive);
