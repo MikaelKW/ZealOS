@@ -653,6 +653,19 @@ I64 FAT32AllocContiguousClus(CDrive *drive, I64 count)
 	return first;
 }
 
+I64 FAT32DirClusNext(CDrive *drive, U8 *buf, I64 c)
+{//Go on in the next clus of a dir, after the end mark. Preallocated dirs have one already.
+//Entries after the end mark are not valid, so the clus is cleared in both cases.
+	I64 res = ClusNumNext(drive, c);
+
+	if (res == INVALID_CLUS)
+		res = ClusAlloc(drive, c, 1);
+	MemSet(buf, 0, BLK_SIZE * drive->spc);
+	ClusWrite(drive, buf, res, 1);
+
+	return res;
+}
+
 Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_chain)
 {
 //See $LK,"::/Doc/CutCorners.DD"$.
@@ -781,10 +794,8 @@ Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_cha
 					tmp_buf			= buf;
 					buf				= last_buf;
 					last_buf		= tmp_buf;
-					cur_dir_clus	= ClusAlloc(drive, cur_dir_clus, 1);
+					cur_dir_clus	= FAT32DirClusNext(drive, buf, cur_dir_clus);
 					cur_dir_entry	= 0;
-					MemSet(buf, 0, BLK_SIZE * drive->spc);
-					ClusWrite(drive, buf, cur_dir_clus, 1);
 				}
 			}
 			MemCopy(&buf[cur_dir_entry], &de, de_count * sizeof(CFAT32DirEntry));
@@ -792,11 +803,7 @@ Bool FAT32DirNew(CDrive *drive, U8 *cur_dir, CDirEntry *tmpde, Bool free_old_cha
 					 drive->data_area + cur_dir_clus * drive->spc + cur_dir_entry >> FAT32_ENTRIES_BITS, 1);
 			cur_dir_entry += de_count;
 			if (cur_dir_entry == entries_per_clus)
-			{
-				cur_dir_clus = ClusAlloc(drive, cur_dir_clus, 1);
-				MemSet(buf, 0, BLK_SIZE * drive->spc);
-				ClusWrite(drive, buf, cur_dir_clus, 1);
-			}
+				cur_dir_clus = FAT32DirClusNext(drive, buf, cur_dir_clus);
 			else
 			{
 				MemSet(&buf[cur_dir_entry], 0, sizeof(CFAT32DirEntry));
