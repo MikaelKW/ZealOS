@@ -377,3 +377,44 @@ returns default.
 
 	return default;
 }
+
+U0 DiskTextCopy(U8 *dst, U8 *src, I64 size)
+{//Copy text from a disk without the spaces around it.
+	I64 i;
+
+	while (size && *src == CH_SPACE)
+	{
+		src++;
+		size--;
+	}
+	for (i = 0; i < size; i++)
+	{
+		dst[i] = src[i];
+		if (!(CH_SPACE < dst[i] < 0x7F))
+			dst[i] = CH_SPACE;
+	}
+	while (i && dst[i - 1] == CH_SPACE)
+		i--;
+	dst[i] = 0;
+}
+
+Bool DiskTextIsPlain(U8 *st)
+{//Can it be put between quotation marks in ZealC code as it is?
+	while (*st && *st != '"' && *st != '\\' && *st != '$$')
+		st++;
+
+	return !*st;
+}
+
+U0 ATAIdTextSet(U16 *id_record, U8 *st, I64 words)
+{//Text in ATA records has its bytes swapped, and spaces at the end.
+	I64 i, len = StrLen(st);
+
+	for (i = 0; i < words * 2; i++)
+	{
+		if (i < len)
+			id_record(U8 *)[i ^ 1] = st[i];
+		else
+			id_record(U8 *)[i ^ 1] = CH_SPACE;
+	}
+}

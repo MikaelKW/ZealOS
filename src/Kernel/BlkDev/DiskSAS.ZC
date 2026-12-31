@@ -586,26 +586,6 @@ U0 SASUnlock()
 	LBtr(&sas_locked, 0);
 }
 
-U0 SASTextCopy(U8 *dst, U8 *src, I64 size)
-{//Copy text from a disk without the spaces around it.
-	I64 i;
-
-	while (size && *src == CH_SPACE)
-	{
-		src++;
-		size--;
-	}
-	for (i = 0; i < size; i++)
-	{
-		dst[i] = src[i];
-		if (!(CH_SPACE < dst[i] < 0x7F))
-			dst[i] = CH_SPACE;
-	}
-	while (i && dst[i - 1] == CH_SPACE)
-		i--;
-	dst[i] = 0;
-}
-
 I64 SASSerialGet(CSASDisk *disk, U8 *serial)
 {//Get the serial number of a disk, empty if it has none. Returns 0 or the error.
 	U8	cdb[16], *buf = sas_ctrl->buf;
@@ -620,7 +600,7 @@ I64 SASSerialGet(CSASDisk *disk, U8 *serial)
 	cdb[4] = 96;
 	res = SASCmdOnce(disk, cdb, 6, buf, 96, FALSE, 30);
 	if (!res)
-		SASTextCopy(serial, buf + 4, MinI64(buf[3], SAS_SERIAL_SIZE - 1));
+		DiskTextCopy(serial, buf + 4, MinI64(buf[3], SAS_SERIAL_SIZE - 1));
 	else if (res >> 16 == SCSI_KEY_ILLEGAL)
 		res = 0;
 
@@ -763,8 +743,8 @@ U0 SASDiskIdentify(CSASDisk *disk)
 	if (!(disk->err = SASCmd(disk, cdb, 6, buf, 96, FALSE)))
 	{
 		disk->scsi_type = buf[0] & 0x1F;
-		SASTextCopy(disk->vendor, buf + 8, 8);
-		SASTextCopy(disk->model, buf + 16, 16);
+		DiskTextCopy(disk->vendor, buf + 8, 8);
+		DiskTextCopy(disk->model, buf + 16, 16);
 		if (!disk->scsi_type)
 		{
 			for (i = 0; i < 5 && SASSerialGet(disk, disk->serial); i++)
@@ -865,22 +845,6 @@ U0 SASDisksUpdate()
 		SASCtrlUpdate(sas);
 }
 
-U8 *SASRegsMap(I64 addr)
-{//Where we can access the registers. UEFI often puts them above 4 GiB, where nothing is mapped. NULL: no addresses left.
-	I64	 pages1Gig = 1, *pte;
-	U8	*res;
-
-	if (addr < 1 << 32)
-		return dev.uncached_alias + addr;
-	if (!(res = Mem64DevAlloc(&pages1Gig)))
-		return NULL;
-	pte  = MemPageTable(res);
-	*pte = 0x197 + addr & ~(mem_page_size - 1); //See $LK,"UncachedAliasAlloc",A="MN:UncachedAliasAlloc"$().
-	InvalidatePage(res);
-
-	return res + addr & (mem_page_size - 1);
-}
-
 U0 SASCtrlAdd(I64 bdf, I64 id)
 {//Start a controller and look for its disks. The caller has the lock.
 	CSASCtrl	*sas, **last = &sas_ctrls;
@@ -904,7 +868,7 @@ U0 SASCtrlAdd(I64 bdf, I64 id)
 		"SAS: The BIOS gave its registers no address.\n";
 		return;
 	}
-	if (!(regs = SASRegsMap(bar & ~0xF)))
+	if (!(regs = DevRegsMap(bar & ~0xF)))
 	{
 		"SAS: Too many controllers.\n";
 		return;
@@ -1015,32 +979,12 @@ I64 SASPortFind(U8 *serial, I64 port_num)
 
 U8 *SASPortCode(I64 port_num)
 {//ZealC code that makes bd the disk of this port, also after a restart. $LK,"Mount2",A="MN:Mount2"$() calls this by name.
-	CSASDisk	*disk = SASPortDisk(port_num);
-	U8			*ptr;
+	CSASDisk *disk = SASPortDisk(port_num);
 
-	if (disk && *disk->serial)
-	{
-		ptr = disk->serial;
-		while (*ptr && *ptr != '"' && *ptr != '\\' && *ptr != '$$')
-			ptr++;
-		if (!*ptr)
-			return MStrPrint("SASPortInit(bd, SASPortFind(\"%s\", %d));", disk->serial, port_num);
-	}
+	if (disk && *disk->serial && DiskTextIsPlain(disk->serial))
+		return MStrPrint("SASPortInit(bd, SASPortFind(\"%s\", %d));", disk->serial, port_num);
 
 	return MStrPrint("SASPortInit(bd, %d);", port_num);
-}
-
-U0 SASIdTextSet(U16 *id_record, U8 *st, I64 words)
-{//Text in ATA records has its bytes swapped, and spaces at the end.
-	I64 i, len = StrLen(st);
-
-	for (i = 0; i < words * 2; i++)
-	{
-		if (i < len)
-			id_record(U8 *)[i ^ 1] = st[i];
-		else
-			id_record(U8 *)[i ^ 1] = CH_SPACE;
-	}
 }
 
 U0 SASPortInit(CBlkDev *bd, I64 port_num)
@@ -1064,8 +1008,8 @@ U0 SASPortInit(CBlkDev *bd, I64 port_num)
 		StrCopy(buf, disk->model); //The vendor is just "ATA".
 	else
 		StrPrint(buf, "%s %s", disk->vendor, disk->model);
-	SASIdTextSet(bd->dev_id_record + 27, buf, 20);
-	SASIdTextSet(bd->dev_id_record + 10, disk->serial, 10);
+	ATAIdTextSet(bd->dev_id_record + 27, buf, 20);
+	ATAIdTextSet(bd->dev_id_record + 10, disk->serial, 10);
 }
 
 I64 SASBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write)
