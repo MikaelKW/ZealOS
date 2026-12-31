@@ -26,7 +26,7 @@ $FG,5$Limits$FG$
 
 * $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
 
-* Partitions on $FG,2$SATA$FG$ and $FG,2$SAS$FG$ drives only.
+* Partitions on $FG,2$SATA$FG$, $FG,2$SAS$FG$ and $FG,2$NVMe$FG$ drives only.
 
 $FG,5$ext3 and ext4$FG$
 They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read and written: extents, checksums, 64-bit block numbers and flexible groups.
