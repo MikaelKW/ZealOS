@@ -118,6 +118,8 @@ public Bool BootMHDIns(U8 drv_let, U8 *drv_list=NULL)
 
 		if (drive->fs_type != FSt_REDSEA && drive->fs_type != FSt_FAT32)
 			PrintErr("File System Not Supported\n");
+		else if (drive->bd->blk_size != BLK_SIZE)
+			PrintErr("This boot loader needs a disk with blocks of 512 bytes. Use Limine.\n");
 		else
 		{
 			bd = drive->bd;
@@ -190,7 +192,8 @@ public Bool BootMHDIns(U8 drv_let, U8 *drv_list=NULL)
 				res = TRUE;
 			}
 		}
-		"\nZealOS Public Domain HDD MBR Boot Loader installed.\n\n";
+		if (res)
+			"\nZealOS Public Domain HDD MBR Boot Loader installed.\n\n";
 	}
 	catch
 		PutExcept;

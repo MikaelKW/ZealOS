@@ -4628,7 +4628,7 @@ I64 Ext2GroupMeta(I64 g, I64 gdt_blks, I64 itb)
 }
 
 Bool Ext2Format(U8 drv_let, Bool quick=TRUE)
-{//Make an ext2 file system on a partition: revision 1, 256-byte inodes, 4K blocks (1K below 64 MB),
+{//Make an ext2 file system on a partition: revision 1, 256-byte inodes, 4K blocks (1K below 64 MB, if the disk has small ones),
 //features filetype, sparse_super, large_file. Returns TRUE on success.
 	CDrive			*drive = Letter2Drive(drv_let);
 	CExt2SuperBlk	*sb = CAlloc(sizeof(CExt2SuperBlk));
@@ -4643,7 +4643,7 @@ Bool Ext2Format(U8 drv_let, Bool quick=TRUE)
 	try
 	{
 		unlock = DriveLock(drive);
-		if (drive->size << BLK_SIZE_BITS >= 0x4000000)
+		if (drive->size << BLK_SIZE_BITS >= 0x4000000 || drive->bd->blk_size > 1024)
 			bs = 4096;
 		else
 			bs = 1024;

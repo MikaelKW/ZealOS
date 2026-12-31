@@ -159,6 +159,22 @@ U0 Mem64DevFree(U8 *base, I64 pages1Gig)
 	LBtr(&sys_semas[SEMA_DEV_MEM], 0);
 }
 
+U8 *DevRegsMap(I64 addr)
+{//Where we can access the registers. UEFI often puts them above 4 GiB, where nothing is mapped. NULL: no addresses left.
+	I64	 pages1Gig = 1, *pte;
+	U8	*res;
+
+	if (addr < 1 << 32)
+		return dev.uncached_alias + addr;
+	if (!(res = Mem64DevAlloc(&pages1Gig)))
+		return NULL;
+	pte  = MemPageTable(res);
+	*pte = 0x197 + addr & ~(mem_page_size - 1); //See $LK,"UncachedAliasAlloc",A="MN:UncachedAliasAlloc"$().
+	InvalidatePage(res);
+
+	return res + addr & (mem_page_size - 1);
+}
+
 U0 UncachedAliasAlloc() //Make uncached alias for 4 lowest Gig.
 {
 	I64 i = 4, *pte;

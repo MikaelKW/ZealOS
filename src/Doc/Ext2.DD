@@ -26,7 +26,7 @@ $FG,5$Limits$FG$
 
 * $LK,"FileWrite",A="MN:FileWrite"$() writes a whole file at a time.  $LK,"FOpen",A="MN:FOpen"$() keeps the whole file in memory until $LK,"FClose",A="MN:FClose"$(), so it needs as much memory as the file is big.
 
-* Partitions on $FG,2$SATA$FG$ and $FG,2$SAS$FG$ drives only.
+* Partitions on $FG,2$SATA$FG$, $FG,2$SAS$FG$ and $FG,2$NVMe$FG$ drives only.
 
 $FG,5$ext3 and ext4$FG$
 They show as type $FG,2$EXT2$FG$, too.  All of the usual $FG,2$ext4$FG$ features of a Linux installation can be read and written: extents, checksums, 64-bit block numbers and flexible groups.
@@ -71,7 +71,7 @@ $LK,"Format",A="MN:Format"$($FG,2$'D'$FG$,$FG,2$ TRUE$FG$,$FG,2$ FALSE$FG$,$FG,2
 
 $BK,1$WARNING:$BK,0$	This erases the partition.
 
-Block size is 4K, or 1K on partitions smaller than 64 Meg.  Volumes made in Linux with $FG,2$mke2fs -t ext2$FG$ work, too.
+Block size is 4K, or 1K on partitions smaller than 64 Meg if the disk itself has blocks of 512 bytes.  Volumes made in Linux with $FG,2$mke2fs -t ext2$FG$ work, too.
 
 $FG,5$Booting from ext2$FG$
 The ZealOS boot loaders can't read ext2.  You need two partitions: a small $FG,2$FAT32$FG$ partition, which holds the $FG,2$Limine$FG$ boot loader and a copy of the kernel, and the ext2 partition, which holds everything else.  The OS installer does this when you choose ext2.  To do it by hand, boot the Limine install CD/DVD.  When the files have been copied to $FG,2$D$FG$ and $FG,2$C$FG$ is the $FG,2$FAT32$FG$ partition:
@@ -83,6 +83,8 @@ $ID,2$1) $LK,"BootHDIns",A="MN:BootHDIns"$($FG,2$'D'$FG$) compiles the kernel.
 3) $LK,"LimineExt2Ins",A="FF:::/System/Boot/LimineMHDIns.ZC,Bool LimineExt2Ins"$($FG,2$'C'$FG$,$FG,2$ 'D'$FG$) copies the kernel and the Limine files to $FG,2$C$FG$, and makes the disk bootable.  On a $LK,"GPT",A="FI:::/Doc/GPT.DD"$ disk, only with $FG,2$UEFI$FG$.
 $ID,-2$
 The kernel that boots is the copy on $FG,2$C$FG$.  Each time you recompile the kernel, $LK,"BootHDIns",A="MN:BootHDIns"$() updates that copy, if it is clear which one it is: the only partition on the same disk with the $FG,2$Limine$FG$ files and without a ZealOS system, when there is only one ext2 system on the disk.  Otherwise it tells you to do it: $LK,"Copy",A="MN:Copy"$($FG,2$"D:/Boot/Kernel.ZXE"$FG$,$FG,2$ "C:/Boot/Kernel.ZXE"$FG$).
+
+On a disk with blocks of 4096 bytes, the $FG,2$FAT32$FG$ partition must have at least 260 Meg.  UEFI and $FG,2$Limine$FG$ don't recognize a smaller one.
 
 The installer's Upgrade option asks for the $FG,2$FAT32$FG$ partition, too, and updates the kernel and the $FG,2$Limine$FG$ files there.
 

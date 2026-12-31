@@ -33,7 +33,7 @@ U0 BlkDevLockFwdingSet(CBlkDev *bd)
 I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free)
 {//It will mount just one partition of prt_num>=0.
 //When repartitioing whole drive, whole_drive=TRUE.
-	I64			 i, j, ext_base, offset, res = 0, num = 0;
+	I64			 i, j, ext_base, offset, res = 0, num = 0, unit = bd->blk_size >> BLK_SIZE_BITS; //Partition tables count in blocks of the disk.
 	CDrive		*drive;
 	CRedSeaBoot	 br;
 	CMasterBoot	 mbr;
@@ -95,7 +95,7 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 				ext_base = INVALID_CLUS;
 				while (prt_num < 0 || num <= prt_num)
 				{
-					AHCIAtaBlksRead(bd, &mbr, offset, 1);
+					AHCIAtaBlksRead(bd, &mbr, offset * unit, 1);
 					if (mbr.signature != 0xAA55)
 						break;
 					j = -1;
@@ -108,8 +108,8 @@ I64 BlkDevAdd(CBlkDev *bd, I64 prt_num=I64_MIN, Bool whole_drive, Bool make_free
 							else
 								drive = DriveMakeFreeSlot(DriveNextFreeLet(bd->first_drive_let + res));
 							drive->bd			= bd;
-							drive->drv_offset	= mbr.p[i].offset + offset;
-							drive->size 		= mbr.p[i].size;
+							drive->drv_offset	= (mbr.p[i].offset + offset) * unit;
+							drive->size 		= mbr.p[i].size * unit;
 							switch (mbr.p[i].type)
 							{
 								case MBR_PT_REDSEA:
@@ -244,11 +244,11 @@ U0 BlkDevsInitAll()
 	"\nAHCIInit;\n";
 	AHCIInit;
 
-	if (!blkdev.ahci_hba && (SASInit || sys_boot_image))
-		blkdev.ahci_hba = CAlloc(sizeof(CAHCIHba)); //Only SAS disks, or only the live CD in memory. This stands for a controller without ports.
+	if (!blkdev.ahci_hba && (SASInit + NVMeInit || sys_boot_image))
+		blkdev.ahci_hba = CAlloc(sizeof(CAHCIHba)); //Only SAS or NVMe disks, or only the live CD in memory. This stands for a controller without ports.
 	if (!blkdev.ahci_hba)
 	{
-		"\nZealOS requires AHCI or a supported SAS controller with a disk.\n\n"
+		"\nZealOS requires AHCI, a supported SAS controller with a disk, or an NVMe drive.\n\n"
 		"If in IDE compatibility mode, switch to SATA mode.\n"
 		"If running in a VM, ensure disks are organized under a SATA controller.\n\n"
 		"Rebooting in 10 seconds...\n";
@@ -262,7 +262,7 @@ U0 BlkDevsInitAll()
 		StreamPrint("#exe {Option(OPTf_WARN_PAREN, OFF);}");
 		StreamDoc(kernel_config->add_dev);
 		if (kernel_config->opts[CONFIG_MOUNT_AHCI_AUTO])
-			StreamPrint("MountSASAuto;");
+			StreamPrint("MountSASAuto;MountNVMeAuto;");
 		StreamPrint("#exe {Option(OPTf_WARN_PAREN, ON);}");
 	};
 }

@@ -22,7 +22,7 @@ drv_let=0 means add new drive that is not already mounted.
 	CPlannedDrive	 head, *tmppp;
 	CMasterBoot		 mbr;
 	Bool			 pri = TRUE;
-	I64				 ext_base, drv_let2, pri_count = 0, i, start_offset, offset, total, remaining, cur_arg = 0;
+	I64				 ext_base, drv_let2, pri_count = 0, i, start_offset, offset, total, remaining, cur_arg = 0, unit;
 
 	"This command does not play well\n"
 	"with other operating systems.\n"
@@ -43,10 +43,11 @@ drv_let=0 means add new drive that is not already mounted.
 	if (!drv_let && !(drv_let = Mount(TRUE)) || !(bd = Letter2BlkDev(drv_let, FALSE)) || bd->type != BDT_ATA)
 		return 0;
 
-	total = bd->max_blk + 1;
+	unit = bd->blk_size >> BLK_SIZE_BITS;
+	total = (bd->max_blk + 1) / unit; //Partition tables count in blocks of the disk, so everything here does.
 	QueueInit(&head);
 	drv_let2 = bd->first_drive_let;
-	remaining = FloorU64(bd->max_blk + 1, ROUND_DRIVE_TO);
+	remaining = FloorU64(total, ROUND_DRIVE_TO);
 	while (FloorU64(remaining, ROUND_DRIVE_TO) >= ROUND_DRIVE_TO)
 	{
 		tmppp = MAlloc(sizeof(CPlannedDrive));
@@ -97,7 +98,7 @@ drv_let=0 means add new drive that is not already mounted.
 	if (!argc && !AreYouSure)
 		goto pd_done;
 
-	remaining = FloorU64(bd->max_blk + 1, ROUND_DRIVE_TO) - ROUND_DRIVE_TO;
+	remaining = FloorU64(total, ROUND_DRIVE_TO) - ROUND_DRIVE_TO;
 	tmppp = head.next;
 	MemSet(&mbr, 0, BLK_SIZE);
 	mbr.signature = 0xAA55;
@@ -159,7 +160,7 @@ drv_let=0 means add new drive that is not already mounted.
 			mbr.p[1].offset		= offset - ext_base;
 			mbr.p[1].size		= tmppp->size;
 		}
-		AHCIAtaBlksWrite(bd, &mbr, start_offset, 1);
+		AHCIAtaBlksWrite(bd, &mbr, start_offset * unit, 1);
 	}
 
 	bd->flags &= ~(BDF_INITIALIZED | BDF_INIT_IN_PROGRESS);

@@ -20,6 +20,8 @@ $FG,5$Supported Hardware$FG$
 
 * SAS and SATA hard drives at $LK,"LSI SAS2 and SAS3 controllers",A="FI:::/Kernel/BlkDev/DiskSAS.ZC"$ (SAS 9200, 9207, 9210, 9211, 9300 and 9305 series).  $LK,"Mount",A="MN:Mount"$ also finds those connected while ZealOS runs.  To start ZealOS from these drives, the controller needs its own BIOS or UEFI driver.
 
+* $LK,"NVMe",A="FI:::/Kernel/BlkDev/DiskNVMe.ZC"$ drives (M.2 or PCI Express) with blocks of 512 or 4096 bytes.  Their port numbers start at 1000.  To start ZealOS from them, the computer's BIOS or UEFI must support NVMe.
+
 * A few networking cards.
 
 $FG,5$Unsupported Hardware$FG$

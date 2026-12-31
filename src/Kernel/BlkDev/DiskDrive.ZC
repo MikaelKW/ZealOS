@@ -395,6 +395,8 @@ U0 DriveRep()
 				"SATA Port: %02d", bd->port_num;
 			else if (bd->sas_disk)
 				"SAS Port: %d", bd->port_num;
+			else if (bd->nvme_disk)
+				"NVMe Port: %d", bd->port_num;
 			else if (bd->type == BDT_ATAPI && bd->RAM_disk)
 				"In memory";
 			'\n';

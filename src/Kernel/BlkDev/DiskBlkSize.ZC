@@ -1,0 +1,49 @@
+//Disks with blocks of 4096 bytes ("4Kn"). ZealOS counts in blocks of $LK,"BLK_SIZE",A="MN:BLK_SIZE"$ everywhere, so 8 of its blocks are
+//one block of the disk. bd->blk_size tells which kind it is. The numbers in partition tables count blocks of the disk.
+
+Bool DiskBlkSizeIsUsable(I64 size)
+{//Can ZealOS use disks with blocks of this size?
+	return size == BLK_SIZE || size == DISK_BLK_SIZE_MAX;
+}
+
+I64 DiskPartBlksRW(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write,
+				   I64 (*fp_rw)(CBlkDev *bd, U8 *buf, I64 blk, I64 count, Bool write))
+{//Read or write when the first or last block of the disk is only partly wanted. To write a part, the block is read,
+//changed and written back. fp_rw does whole blocks. Returns the number of bytes.
+//The caller has the lock of the disk, so nobody else writes to that block in between.
+	I64	 n, skip, res = count << BLK_SIZE_BITS, unit = bd->blk_size >> BLK_SIZE_BITS;
+	U8	*tmp = MAlloc(bd->blk_size);
+
+	try
+	{
+		while (count > 0)
+		{
+			skip = blk % unit;
+			if (!skip && count >= unit)
+			{
+				n = count - count % unit;
+				(*fp_rw)(bd, buf, blk, n, write);
+			}
+			else
+			{
+				n = MinI64(count, unit - skip);
+				(*fp_rw)(bd, tmp, blk - skip, unit, FALSE);
+				if (write)
+				{
+					MemCopy(tmp + skip << BLK_SIZE_BITS, buf, n << BLK_SIZE_BITS);
+					(*fp_rw)(bd, tmp, blk - skip, unit, TRUE);
+				}
+				else
+					MemCopy(buf, tmp + skip << BLK_SIZE_BITS, n << BLK_SIZE_BITS);
+			}
+			blk	  += n;
+			count -= n;
+			buf	  += n << BLK_SIZE_BITS;
+		}
+		Free(tmp);
+	}
+	catch
+		Free(tmp);
+
+	return res;
+}

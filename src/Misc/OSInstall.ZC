@@ -352,6 +352,8 @@ U0 VMInstallWiz()
 			}
 		}
 	}
+	if (ata_port == -1 && NVMePortDisk(NVME_PORT_BASE))
+		ata_port = NVME_PORT_BASE; //The first NVMe drive
 	for (i = 0; i < AHCI_MAX_PORTS; i++)
 	{
 		if (PCIBt(&blkdev.ahci_hba->ports_implemented, i))

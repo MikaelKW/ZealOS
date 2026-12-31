@@ -15,45 +15,67 @@ CBlkDev *ATAMount(U8 first_drive_let, I64 type, I64 port_num)
 	return NULL;
 }
 
-I64 MountSASAuto()
+Bool PortAutoMount(I64 port_num)
+{//Mount the disk at a SAS or NVMe port with the next free letter. Returns FALSE if there is no letter left.
+	CBlkDev	*bd = NULL;
+	I64		 let = blkdev.first_hd_drive_let;
+
+	while (Letter2BlkDevType(let) == BDT_ATA && Letter2Drive(let, FALSE))
+		let++;
+	if (Letter2BlkDevType(let) != BDT_ATA)
+	{//A server can have many disks.
+		"No drive letter left for port %d and higher.\n", port_num;
+		return FALSE;
+	}
+
+	try
+	{
+		bd = BlkDevNextFreeSlot(blkdev.first_hd_drive_let, BDT_ATA);
+		if (port_num >= NVME_PORT_BASE)
+		{
+			"NVMePortInit(bd, %d);\n", port_num;
+			NVMePortInit(bd, port_num);
+		}
+		else
+		{
+			"SASPortInit(bd, %d);\n", port_num;
+			SASPortInit(bd, port_num);
+		}
+		BlkDevAdd(bd,, FALSE, FALSE);
+	}
+	catch
+	{//For example more partitions than letters
+		Fs->catch_except = TRUE;
+		"Port %d is not mounted.\n", port_num;
+		if (bd && bd->bd_signature == BD_SIGNATURE_VAL)
+			BlkDevDel(bd);
+	}
+
+	return TRUE;
+}
+
+U0 MountSASAuto()
 {//Mount the disks at SAS controllers. This comes after all other drives, so those keep their letters.
 	CSASCtrl	*sas;
-	CBlkDev		*bd;
-	I64			 i, let, res = 0;
+	I64			 i;
 
 	SASInit;
 	for (sas = sas_ctrls; sas; sas = sas->next)
 		for (i = sas->port_base; i < sas->port_base + sas->disks_num; i++)
-			if (SASPortDisk(i))
-			{
-				let = blkdev.first_hd_drive_let;
-				while (Letter2BlkDevType(let) == BDT_ATA && Letter2Drive(let, FALSE))
-					let++;
-				if (Letter2BlkDevType(let) != BDT_ATA)
-				{//A server can have many disks.
-					"SAS: No drive letter left for port %d and higher.\n", i;
-					return res;
-				}
+			if (SASPortDisk(i) && !PortAutoMount(i))
+				return;
+}
 
-				"SASPortInit(bd, %d);\n", i;
-				bd = NULL;
-				try
-				{
-					bd = BlkDevNextFreeSlot(blkdev.first_hd_drive_let, BDT_ATA);
-					SASPortInit(bd, i);
-					if (BlkDevAdd(bd,, FALSE, FALSE))
-						res++;
-				}
-				catch
-				{//For example more partitions than letters
-					Fs->catch_except = TRUE;
-					"SAS: Port %d is not mounted.\n", i;
-					if (bd && bd->bd_signature == BD_SIGNATURE_VAL)
-						BlkDevDel(bd);
-				}
-			}
+U0 MountNVMeAuto()
+{//Mount the NVMe drives, after the SAS disks.
+	CNVMeCtrl	*ctrl;
+	I64			 i;
 
-	return res;
+	NVMeInit;
+	for (ctrl = nvme_ctrls; ctrl; ctrl = ctrl->next)
+		for (i = ctrl->port_base; i < ctrl->port_base + ctrl->disks_num; i++)
+			if (NVMePortDisk(i) && !PortAutoMount(i))
+				return;
 }
 
 I64 MountAHCIAuto()
